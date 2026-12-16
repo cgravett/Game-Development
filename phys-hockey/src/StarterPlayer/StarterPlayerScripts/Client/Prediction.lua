@@ -21,6 +21,7 @@ local REDUNDANT_FRAMES = 3
 local MAX_HISTORY = 180
 
 local skater = Sim.newSkater(1, 1)
+skater.aimRate = Config.Stick.PlayerMaxAimRadiansPerSecond -- Build 60: as the server has it
 local frames: { Protocol.Frame } = {}
 
 -- Puck prediction: the puck is re-simulated from the newest server state through the frames
@@ -39,6 +40,9 @@ type StickState = {
 	swingStart: boolean,
 	swingSpeed: number,
 	swingLift: number,
+	shotYaw: number,
+	spinShot: boolean?,
+	spinStep: number?, -- Build 51: the sim-driven spin turn this frame took (replayed as recorded)
 	lifted: boolean,
 	lofting: boolean,
 	spin: number,
@@ -53,6 +57,13 @@ puckWorld.skaters = { ghost }
 local puckPrev = puckWorld.puck.pos
 local puckError = Vector3.zero
 local puckReady = false
+-- Build 55: the pond's other predicted pucks, by puck id (see advanceExtra).
+type Extra = { world: Sim.World, ghost: Sim.Skater, skaters: { Sim.Skater }, prev: Vector3, err: Vector3, ready: boolean, stepped: number }
+local extras: { [number]: Extra } = {}
+-- Build 55: puck ids in the server's step order (its snapshot order) and which of them is the
+-- main predicted puck (Prediction.setPuckOrder, from Client/Pond).
+local chainOrder: { number } = {}
+local chainMain: number? = nil
 local PUCK_SNAP = 10
 -- Dash timers before each frame ran. The server does not send them, so a replay starts from
 -- the value saved with the oldest unacknowledged frame.
@@ -238,6 +249,7 @@ function Prediction.reset()
 	puckReady = false
 	visualError = Vector3.zero
 	puckError = Vector3.zero
+	table.clear(extras)
 end
 
 local function recordStick(wasActive: boolean): StickState
@@ -253,6 +265,9 @@ local function recordStick(wasActive: boolean): StickState
 		swingStart = skater.stickState == Sim.ACTIVE and not wasActive,
 		swingSpeed = skater.swingSpeed,
 		swingLift = skater.swingLift,
+		shotYaw = skater.shotYaw,
+		spinShot = skater.spinShot,
+		spinStep = skater.spinStep,
 		lifted = skater.lifted,
 		lofting = skater.lofting,
 		spin = skater.spin,
@@ -262,13 +277,15 @@ end
 
 -- Loads one recorded frame into the ghost skater the puck world collides with. Shot tokens and
 -- contact timers live only on the ghost, exactly as the server keeps them on its skater.
-local function loadGhost(h: StickState, first: boolean)
+local function loadGhostInto(ghost: Sim.Skater, h: StickState, first: boolean)
 	ghost.pos, ghost.vel = h.pos, h.vel
 	ghost.aimYaw, ghost.aimYawPrev = h.aimYaw, h.aimYawPrev
 	ghost.blade, ghost.bladePrev = h.blade, h.bladePrev
 	ghost.stickState = h.stickState
 	ghost.stickTimer = h.stickTimer
 	ghost.swingSpeed, ghost.swingLift = h.swingSpeed, h.swingLift
+	ghost.shotYaw = h.shotYaw
+	ghost.spinShot = h.spinShot
 	ghost.lifted, ghost.lofting = h.lifted, h.lofting
 	if first then
 		-- A swing already under way when the server state was taken has been applied there.
@@ -287,12 +304,47 @@ local function loadGhost(h: StickState, first: boolean)
 end
 
 -- ahead: ticks since the newest snapshot, which places the stand-ins.
-local function advancePuck(h: StickState, first: boolean, ahead: number)
-	loadGhost(h, first)
-	loadStandIns(ahead)
+local function advancePuck(h: StickState, first: boolean, ahead: number, carry: Sim.Skater?, loadOthers: boolean?)
+	loadGhostInto(ghost, h, first)
+	if carry then
+		ghost.swingUsed, ghost.cooldown, ghost.ignoreTimer = carry.swingUsed, carry.cooldown, carry.ignoreTimer
+	end
+	if loadOthers ~= false then
+		loadStandIns(ahead)
+	end
 	puckWorld.tick += 1
 	Sim.World.stepPuck(puckWorld, TICK)
 	table.clear(puckWorld.events)
+end
+
+-- Build 55: the pond's other pucks within reach are predicted the same way, each in its own
+-- world with its own ghost. With only the nearest puck predicted, every other puck by your stick
+-- (a lake puck, the pucks you drop with P) was drawn from snapshots a round trip late: hitting
+-- one reacted late, and the prediction swapping between two pucks at your feet dropped the one
+-- you were carrying.
+-- On the server every pond puck world shares the one skater, so a contact with one puck (the
+-- shot token swingUsed, ignoreTimer, cooldown) holds for all the others that tick. Live steps
+-- copy that contact state along the chain, main puck first (carry); a replay from a snapshot
+-- runs each puck alone, so two pucks hit by one swing can still disagree for a snapshot.
+-- loadOthers: false when the stand-ins are already where this step needs them.
+local function advanceExtra(e: Extra, h: StickState, first: boolean, ahead: number, carry: Sim.Skater?, loadOthers: boolean)
+	loadGhostInto(e.ghost, h, first)
+	if carry then
+		e.ghost.swingUsed, e.ghost.cooldown, e.ghost.ignoreTimer = carry.swingUsed, carry.cooldown, carry.ignoreTimer
+	end
+	if loadOthers then
+		loadStandIns(ahead)
+	end
+	local list = e.skaters
+	table.clear(list)
+	list[1] = e.ghost
+	for i = 1, #standIns do
+		list[i + 1] = standIns[i]
+	end
+	e.world.skaters = list
+	e.world.tick += 1
+	Sim.World.stepPuck(e.world, TICK)
+	table.clear(e.world.events)
 end
 
 function Prediction.setPredicting(on: boolean)
@@ -324,7 +376,7 @@ function Prediction.step(input: Sim.Input)
 	seq += 1
 	-- Let go of lift over the puck: the stick stays up until the blade is off it (Sim.holdLift).
 	local lift = input.lift
-	if puckReady and predicting and not needsSync then
+	if puckReady and predicting and not needsSync and not (input :: any).strike then
 		lift = Sim.holdLift(skater, puckWorld.puck.pos, lift)
 	end
 	local frame: Protocol.Frame = {
@@ -340,6 +392,7 @@ function Prediction.step(input: Sim.Input)
 		lift = lift,
 		loft = input.loft,
 		brake = input.brake,
+		spin = input.spin, -- Build 51: the spin shot press
 	}
 	table.insert(frames, frame)
 	table.insert(dashBefore, { skater.dashTimer, skater.dashCooldown, if skater.sprintHeld then 1 else 0, skater.dashSpeed, skater.carveSpin, skater.wishX, skater.wishZ, skater.carveAcc })
@@ -361,8 +414,52 @@ function Prediction.step(input: Sim.Input)
 		table.remove(stickHistory, 1)
 	end
 	puckPrev = puckWorld.puck.pos
-	if puckReady then
-		advancePuck(h, false, #stickHistory)
+	-- Build 55: the predicted pucks step in the server's order (its snapshot order, chainOrder),
+	-- each taking the contact state the one before left (see advanceExtra); any not in the order
+	-- (a match, or a puck the order doesn't list yet) step after. Then every ghost keeps the
+	-- final state, so next tick whichever puck comes first starts from it.
+	local ahead = #stickHistory
+	local carry: Sim.Skater? = nil
+	local mainDone = not puckReady
+	for _, e in extras do
+		e.prev = e.world.puck.pos
+	end
+	for _, id in chainOrder do
+		if id == chainMain then
+			if not mainDone then
+				advancePuck(h, false, ahead, carry, carry == nil)
+				carry = ghost
+				mainDone = true
+			end
+		else
+			local e = extras[id]
+			if e and e.ready and e.stepped ~= seq then
+				advanceExtra(e, h, false, ahead, carry, carry == nil)
+				e.stepped = seq
+				carry = e.ghost
+			end
+		end
+	end
+	if not mainDone then
+		advancePuck(h, false, ahead, carry, carry == nil)
+		carry = ghost
+	end
+	for _, e in extras do
+		if e.ready and e.stepped ~= seq then
+			advanceExtra(e, h, false, ahead, carry, carry == nil)
+			e.stepped = seq
+			carry = e.ghost
+		end
+	end
+	if carry then
+		if puckReady and carry ~= ghost then
+			ghost.swingUsed, ghost.cooldown, ghost.ignoreTimer = carry.swingUsed, carry.cooldown, carry.ignoreTimer
+		end
+		for _, e in extras do
+			if e.ready and e.ghost ~= carry then
+				e.ghost.swingUsed, e.ghost.cooldown, e.ghost.ignoreTimer = carry.swingUsed, carry.cooldown, carry.ignoreTimer
+			end
+		end
 	end
 end
 
@@ -398,6 +495,9 @@ end
 -- The pond: the predicted puck runs on the pond's layout (nil = the match rink).
 function Prediction.setLayout(layout: any)
 	puckWorld.layout = layout
+	for _, e in extras do
+		e.world.layout = layout
+	end
 end
 
 -- The pond switches which puck it predicts: forget the old one so the next server state starts
@@ -407,8 +507,98 @@ function Prediction.resetPuck()
 	puckError = Vector3.zero
 end
 
+-- Build 55: which of the pond's other pucks to predict (by puck id). Ones no longer listed are
+-- dropped; new ones start fresh from their next server state.
+function Prediction.setExtraPucks(ids: { [number]: boolean })
+	for id in extras do
+		if not ids[id] then
+			extras[id] = nil
+		end
+	end
+	for id in ids do
+		if not extras[id] then
+			local w = Sim.World.new()
+			w.goalsEnabled = false
+			w.stickHits = true
+			w.layout = puckWorld.layout
+			extras[id] = { world = w, ghost = Sim.newSkater(1, 1), skaters = {}, prev = w.puck.pos, err = Vector3.zero, ready = false, stepped = 0 }
+		end
+	end
+end
+
+-- Build 55: the order the server steps the predicted pucks in (ids, its snapshot order) and the
+-- main predicted puck's id, so one swing's contact goes to the same puck here as there.
+function Prediction.setPuckOrder(order: { number }, main: number?)
+	table.clear(chainOrder)
+	table.move(order, 1, #order, 1, chainOrder)
+	chainMain = main
+end
+
+-- Build 55: an extra puck's server state: restart it there and replay the unacknowledged frames,
+-- exactly as reconcilePuck does for the main one.
+function Prediction.reconcileExtra(id: number, px: number, py: number, pz: number, vx: number, vy: number, vz: number)
+	local e = extras[id]
+	if not e then
+		return
+	end
+	local w = e.world
+	local before = w.puck.pos
+	w.puck.pos = Vector3.new(px, py, pz)
+	w.puck.vel = Vector3.new(vx, vy, vz)
+	for i, h in stickHistory do
+		advanceExtra(e, h, i == 1, i, nil, true)
+	end
+	if e.ready then
+		local correction = before - w.puck.pos
+		if correction.Magnitude > PUCK_SNAP then
+			e.err = Vector3.zero
+			e.prev = w.puck.pos
+		else
+			e.err += correction
+			e.prev -= correction
+		end
+	else
+		e.prev = w.puck.pos
+		e.ready = true
+	end
+end
+
+-- Build 55: where to draw an extra predicted puck (nil until it has a server state).
+function Prediction.renderExtra(id: number, alpha: number, dt: number): Vector3?
+	local e = extras[id]
+	if not e or not e.ready or not predicting or needsSync then
+		return nil
+	end
+	e.err *= math.exp(-14 * dt)
+	return e.prev:Lerp(e.world.puck.pos, alpha) + e.err
+end
+
+-- Build 55: where the predicted puck is this tick (the touch SHOOT picks its way round by it).
+function Prediction.puckPosition(): Vector3
+	return puckWorld.puck.pos
+end
+
 function Prediction.puckReady(): boolean
 	return puckReady and predicting and not needsSync
+end
+
+-- Build 55: the nearest predicted puck to a point (the main one or a ready extra), for the touch
+-- SHOOT's way round; nil when nothing is predicted.
+function Prediction.nearestPuck(from: Vector3): Vector3?
+	if not predicting or needsSync then
+		return nil
+	end
+	local best: Vector3? = if puckReady then puckWorld.puck.pos else nil
+	local bestD = if best then (best - from).Magnitude else math.huge
+	for _, e in extras do
+		if e.ready then
+			local d = (e.world.puck.pos - from).Magnitude
+			if d < bestD then
+				best, bestD = e.world.puck.pos, d
+			end
+		end
+	end
+	return best
 end
 
 function Prediction.stats(reset: boolean?): string
@@ -534,7 +724,7 @@ function Prediction.reconcile(snap: Protocol.SkaterSnap)
 			-- Turn the stick again from the corrected position. Turning it into the boards levers
 			-- the skater off them, and that push has to be replayed like any other movement.
 			skater.aimYaw = recorded.aimYawPrev
-			Sim.turnAim(skater, frame, TICK, lockedBefore)
+			Sim.turnAim(skater, frame, TICK, lockedBefore, recorded.spinStep)
 			recorded.aimYaw = skater.aimYaw
 			lockedBefore = recorded.spunOut
 			replayed = true

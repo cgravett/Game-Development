@@ -26,6 +26,7 @@ local Controls = require(Client:WaitForChild("Controls"))
 local Fx = require(Client:WaitForChild("Fx"))
 local Hud = require(Client:WaitForChild("Hud"))
 local Menu = require(Client:WaitForChild("Menu"))
+local Party = require(Client:WaitForChild("Party"))
 local Prefs = require(Client:WaitForChild("Prefs"))
 local Prediction = require(Client:WaitForChild("Prediction"))
 local Results = require(Client:WaitForChild("Results"))
@@ -93,6 +94,8 @@ local refreshTouchExtras: () -> ()
 local enterMatchRef: () -> ()
 local enterMenuRef: () -> ()
 local enterPondRef: () -> ()
+-- Build 54 review: set once the controls tip exists (below), so leaving a mode closes it.
+local closeTipRef: (() -> ())? = nil
 
 for _, kind in { Enum.CoreGuiType.Backpack, Enum.CoreGuiType.Health, Enum.CoreGuiType.EmotesMenu } do
 	pcall(function()
@@ -265,6 +268,16 @@ end
 -- Settings, Arenas: show matches in the player's chosen arena (looks only; every rink plays
 -- the same).
 local function matchArena(map: string): string
+	-- Build 59: the pond 3v3 is played on the shared pond's own big rink, so no rink pick (equipped,
+	-- Settings or DebugRink) ever re-themes it; the server's "Pond" map is what everyone sees.
+	if map == "Pond" then
+		return "Pond"
+	end
+	-- Build 44, Studio only: the workspace attribute DebugRink shows that rink (trailer capture).
+	local debugRink = if RunService:IsStudio() then workspace:GetAttribute("DebugRink") else nil
+	if type(debugRink) == "string" and ArenaBuilder.Themes[debugRink] then
+		return debugRink
+	end
 	-- An equipped rink (season pass) beats the Settings pick.
 	local rinkItem = profile and profile.look and Catalog.ById[profile.look.rink]
 	local rinkStyle = rinkItem and rinkItem.style
@@ -345,6 +358,14 @@ end
 
 -- End of the game: call out 30 and 10 seconds left, then count 3, 2, 1 under the score bug.
 local function timeCallFor(state: any, clock: number): (string?, boolean?)
+	-- Build 58: a new match waits for players to join (QueueSeconds) before the face-off.
+	if state.phase == "Countdown" and state.endsAt and state.endsAt > 0 then
+		local left = math.ceil(state.endsAt - workspace:GetServerTimeNow())
+		if left >= 1 then
+			return `MATCH STARTS IN {left}`, false
+		end
+		return nil, nil
+	end
 	if state.phase == "Buzzer" then
 		return "FINAL HORN", true
 	end
@@ -373,6 +394,22 @@ end
 
 local INK = Color3.fromRGB(30, 34, 48)
 
+-- Build 56: the kind of match this player is in line for ("Ranked" / "Pond"), from the server's
+-- waiting line in the match state; nil if they aren't waiting.
+local refreshGameMenuRef: (() -> ())? = nil -- Build 56 review: set with the in-game menu below
+
+local function myWaitKind(): string?
+	local queue = matchState and matchState.queue
+	if type(queue) == "table" then
+		for _, entry in queue do
+			if type(entry) == "table" and entry[1] == localPlayer.UserId then
+				return if entry[2] == "Pond" then "Pond" else "Ranked"
+			end
+		end
+	end
+	return nil
+end
+
 local function onPhaseChanged(state: any)
 	local phase = state.phase
 	-- On the pond, prediction belongs to your pond skater; someone else's match leaves it alone.
@@ -397,11 +434,18 @@ local function onPhaseChanged(state: any)
 	end
 	if phase == "Countdown" then
 		local team = if mySlot then teamOfSlot(mySlot) else nil
+		-- Build 56: a pond game says it is casual (no ELO); someone in line says what for.
+		local waitKind = if team then nil else myWaitKind()
+		local pond = matchState and matchState.kind == "Pond"
 		Hud.banner(
-			"GET READY",
-			if team then `YOU'RE ON THE {string.upper(Config.Teams[team].Name)} TEAM` else "SPECTATING: THE ICE IS FULL",
+			if pond then "POND GAME: NO ELO" else "GET READY",
+			if team then `YOU'RE ON THE {string.upper(Config.Teams[team].Name)} TEAM`
+				elseif waitKind == "Pond" then "IN LINE FOR THE NEXT POND GAME"
+				elseif waitKind then "IN LINE FOR THE NEXT RANKED MATCH"
+				else "SPECTATING: THE ICE IS FULL",
 			if team == 1 then Hud.AWAY elseif team == 2 then Hud.HOME else INK,
-			Config.Match.CountdownSeconds
+			-- Build 58: held for the whole wait (a new match waits QueueSeconds for players).
+			math.max(Config.Match.CountdownSeconds, if matchState and matchState.endsAt then matchState.endsAt - workspace:GetServerTimeNow() else 0)
 		)
 	elseif phase == "Faceoff" then
 		-- The referee whistles everyone in to the dot; the 3-2-1 count is drawn by the HUD while
@@ -461,10 +505,19 @@ StateRemote.OnClientEvent:Connect(function(state: any)
 	end
 	refreshIdentities()
 	Hud.setScores(state.scores[1], state.scores[2])
+	-- Build 44: every Mini Scoreboard back bling on the ice shows this match's score.
+	if mode == "Match" then
+		Looks.setScore(state.scores[1] or 0, state.scores[2] or 0)
+	end
 	if state.phaseId ~= lastPhaseId or state.matchId ~= lastMatchId or slotChanged then
 		lastPhaseId = state.phaseId
 		lastMatchId = state.matchId
 		onPhaseChanged(state)
+	end
+	-- Build 56 review: an open in-game menu follows the new state (seated, in line, phase).
+	local refresh = refreshGameMenuRef
+	if refresh then
+		refresh()
 	end
 end)
 
@@ -659,11 +712,15 @@ RewardRemote.OnClientEvent:Connect(function(reward: any)
 	elseif type(reward) == "table" and reward.box == true then
 		-- Build 34: a Mystery Box was bought and saved: show what came out.
 		Menu.boxReveal(if type(reward.item) == "string" then reward.item else nil, tonumber(reward.coins) or 0)
-		Fx.goalSound("BoxPop", 1)
+		-- Build 64: no party blowers ("that air horn") on any purchase, as the user asked.
 	elseif type(reward) == "table" and reward.coinPack == true then
 		-- Build 35: a coin pack was bought and saved.
 		Hud.toast(`+{tonumber(reward.coins) or 0} COINS! THANKS FOR YOUR SUPPORT!`, true, 3)
-		Fx.goalSound("BoxPop", 1)
+		-- Build 64: silent (the party blowers were removed from every purchase).
+	elseif type(reward) == "table" and reward.code == true then
+		-- Build 46: a code was redeemed and saved (the notice already says what it gave).
+		-- Build 54: silent, as the user asked (it played the Mystery Box party blowers, the "air
+		-- horn"). The answer under the code box is all the feedback.
 	elseif type(reward) == "table" and reward.challenge == true then
 		Menu.challengeClaimed(reward.id, reward.ok == true, tonumber(reward.amount) or 0, if type(reward.unit) == "string" then reward.unit else "COINS")
 	elseif type(reward) == "table" then
@@ -695,6 +752,13 @@ end)
 NoticeRemote.OnClientEvent:Connect(function(text: any, ok: any, where: any)
 	if type(text) == "string" and where == "corner" then
 		Hud.cornerToast(text, 7)
+	elseif type(text) == "string" and where == "redeem" then
+		-- Build 52: a code's answer shows under the box on Settings -> REDEEM (a toast if that tab
+		-- isn't open any more).
+		local shown = Menu.redeemFeedback and Menu.redeemFeedback(text, ok == true)
+		if not shown then
+			Hud.toast(text, ok == true)
+		end
 	elseif type(text) == "string" then
 		Hud.toast(text, ok == true)
 	end
@@ -855,6 +919,10 @@ local function updateUiScale()
 end
 
 local function leaveCurrentMode()
+	-- Build 54 review: the controls tip (and its input block) never outlives the mode it was shown in.
+	if closeTipRef then
+		closeTipRef()
+	end
 	if isLocalMode() then
 		Training.stop()
 	elseif mode == "Pond" then
@@ -868,6 +936,7 @@ local function leaveCurrentMode()
 	Controls.holdCursor("results", false)
 	Controls.holdCursor("reward", false)
 	Controls.setTouchExtras(nil)
+	Hud.setSkip(nil)
 	Hud.hideReward()
 	Hud.idleWarning(nil)
 	Hud.setTimeCall(nil)
@@ -914,7 +983,10 @@ local function enterMatch(action: string?)
 	Hud.setObjective(nil, nil)
 	Controls.setEnabled(true)
 	lastPhaseId = -1
-	local map = matchArena(if matchState then matchState.map or "Arena" else "Arena")
+	-- Build 59: the pond's queue ring stays on the pond (the server seats it in the pond arena);
+	-- PLAY never borrows a pond game's map from the state the pond was watching.
+	local map = if action == "PlayPond" then "Pond"
+		else matchArena(if matchState and matchState.map ~= "Pond" then matchState.map or "Arena" else "Arena")
 	showRink(map)
 	applyArenaLighting(map)
 	ActionRemote:FireServer(action or "Play")
@@ -958,6 +1030,11 @@ local function enterLocal(pond: boolean, tutorial: boolean?)
 	Training.start(workspace, pond, tutorial)
 	if tutorial then
 		ActionRemote:FireServer("TutorialStart")
+		-- Build 51: SKIP on the drill card goes straight back to the lobby (and tells the funnel).
+		Hud.setSkip(function()
+			ActionRemote:FireServer("TutorialSkip")
+			enterMenu()
+		end)
 	end
 	local look = if profile then profile.look else nil
 	for slot = 1, Protocol.SLOTS do
@@ -993,9 +1070,153 @@ function refreshTouchExtras()
 	end
 end
 
+-- Build 49: once, after the first finished tutorial, a small card says where the controls can be
+-- changed, in this device's words, naming only settings that exist (keys, mouse and stick spin
+-- on PC; stick spin, deadzone and invert on a controller; the touch layout on a phone). OPEN
+-- SETTINGS opens Settings on the CONTROLS page at that part; NOT NOW (or X) just closes it.
+local controlsTip: Frame? = nil
+local function closeControlsTip()
+	local tip = controlsTip
+	if tip then
+		controlsTip = nil
+		tip:Destroy()
+		Controls.holdCursor("controlsTip", false)
+		Controls.block("controlsTip", false) -- Build 54
+	end
+end
+closeTipRef = closeControlsTip
+local function showControlsTip()
+	-- Build 54 review: never over the in-game menu (one modal at a time); it shows next time instead.
+	if controlsTip or Prefs.get("controlsTipSeen") == true or GameMenu.isOpen() then
+		return
+	end
+	local device = InputHints.device()
+	local body, anchor
+	if device == "touch" then
+		body = "Open Settings to move and resize your mobile buttons, or change how fast the swing pad spins your stick."
+		anchor = "mobile"
+	elseif device == "pad" then
+		body = "Open Settings to see your controller buttons and change how fast the stick follows the right stick, and the deadzone."
+		anchor = "stick"
+	else
+		body = "Open Settings to change your keybinds and how fast the mouse spins your stick."
+		anchor = nil
+	end
+	Prefs.set("controlsTipSeen", true)
+	Controls.holdCursor("controlsTip", true)
+	-- Build 54: the card is modal, so the skater behind it gets no input while it is up.
+	Controls.block("controlsTip", true)
+	local WHITE = Color3.new(1, 1, 1)
+	local layer = Instance.new("Frame")
+	layer.Name = "ControlsTip"
+	layer.Size = UDim2.fromScale(1, 1)
+	layer.BackgroundColor3 = Color3.new(0, 0, 0)
+	layer.BackgroundTransparency = 0.45
+	layer.Active = true
+	layer.ZIndex = 80
+	controlsTip = layer
+	local card = Instance.new("Frame")
+	card.AnchorPoint = Vector2.new(0.5, 0.5)
+	card.Position = UDim2.fromScale(0.5, 0.5)
+	card.Size = UDim2.fromOffset(560, 250)
+	card.BackgroundColor3 = Color3.fromRGB(22, 30, 58)
+	card.ZIndex = 81
+	card.Parent = layer
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 12)
+	corner.Parent = card
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(255, 200, 60)
+	stroke.Thickness = 3
+	stroke.Parent = card
+	-- Phones: the card keeps a readable size whatever the screen-wide UI scale.
+	local cardScale = Instance.new("UIScale")
+	cardScale.Scale = math.max(1, 0.8 / math.max(uiScale.Scale, 0.01))
+	cardScale.Parent = card
+	local function text(t: string, size: number, y: number, h: number, color: Color3, font: Enum.Font)
+		local l = Instance.new("TextLabel")
+		l.BackgroundTransparency = 1
+		l.Position = UDim2.fromOffset(28, y)
+		l.Size = UDim2.new(1, -56, 0, h)
+		l.Text = t
+		l.TextSize = size
+		l.TextWrapped = true
+		l.Font = font
+		l.TextColor3 = color
+		l.TextXAlignment = Enum.TextXAlignment.Left
+		l.TextYAlignment = Enum.TextYAlignment.Top
+		l.ZIndex = 82
+		l.Parent = card
+	end
+	text("WANT TO CHANGE YOUR CONTROLS?", 26, 22, 32, Color3.fromRGB(255, 200, 60), Enum.Font.FredokaOne)
+	text(body, 21, 64, 80, WHITE, Enum.Font.GothamMedium)
+	local function button(label: string, x: number, w: number, color: Color3, run: () -> ()): TextButton
+		local b = Instance.new("TextButton")
+		b.AnchorPoint = Vector2.new(0, 1)
+		b.Position = UDim2.new(0, x, 1, -22)
+		b.Size = UDim2.fromOffset(w, 56)
+		b.Text = label
+		b.TextSize = 22
+		b.Font = Enum.Font.FredokaOne
+		b.TextColor3 = WHITE
+		b.BackgroundColor3 = color
+		b.AutoButtonColor = true
+		b.ZIndex = 82
+		b.Parent = card
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 8)
+		c.Parent = b
+		b.Activated:Connect(run)
+		return b
+	end
+	local open = button("OPEN SETTINGS", 28, 300, Color3.fromRGB(40, 170, 90), function()
+		closeControlsTip()
+		-- The practice ice's own menu card first (its leave button says BACK TO MENU), then
+		-- Settings over it; BACK returns to that card.
+		GameMenu.open("BACK TO MENU")
+		GameMenu.openSettings()
+		local show = (Menu :: any).showControls
+		if show then
+			show(anchor)
+		end
+	end)
+	-- Build 54: on a controller, B (Circle on PlayStation) closes the card too, and the button says so.
+	local notNow = if device == "pad" then `({InputHints.padName(Enum.KeyCode.ButtonB)}) NOT NOW` else "NOT NOW"
+	local later = button(notNow, 344, 188, Color3.fromRGB(70, 80, 104), closeControlsTip)
+	later.TextScaled = true -- "(Circle) NOT NOW" is about as wide as the button: shrink, never clip
+	local fit = Instance.new("UITextSizeConstraint")
+	fit.MaxTextSize = 22
+	fit.Parent = later
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 8), UDim.new(0, 8)
+	pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 10), UDim.new(0, 10)
+	pad.Parent = later
+	local x = button("X", 0, 44, Color3.fromRGB(190, 50, 60), closeControlsTip)
+	x.AnchorPoint = Vector2.new(1, 0)
+	x.Position = UDim2.new(1, -12, 0, 12)
+	x.Size = UDim2.fromOffset(44, 44)
+	layer.Parent = screen
+	if Menu.padActive() then -- Build 52 review: only when the pad is in use
+		pcall(function()
+			game:GetService("GuiService").SelectedObject = open
+		end)
+	end
+end
+
+-- Build 51: each tutorial drill passed reports for the tutorial funnel (checked on the server).
+Training.onStepDone = function(n: number)
+	ActionRemote:FireServer(`TutorialStep{n}`)
+end
 Training.onTutorialDone(function()
 	ActionRemote:FireServer("TutorialDone")
+	Hud.setSkip(nil) -- nothing left to skip
 	refreshTouchExtras()
+	-- After the TUTORIAL COMPLETE banner (3 s), while the player is still on the practice ice.
+	task.delay(3.4, function()
+		if Training.isActive() then
+			showControlsTip()
+		end
+	end)
 end)
 
 function enterMatchRef()
@@ -1011,7 +1232,7 @@ function enterPondRef()
 	Hud.toast("Back on the pond.", true)
 end
 
--- Brand-new players (no tutorial, no matches) start in the tutorial instead of the menu, once
+-- Brand-new players (no tutorial, no matches) are offered the tutorial in the lobby, once
 -- per session; MENU leaves it at any time (vault: "First-Time User Experience and Onboarding").
 local autoTutorialChecked = false
 startTutorialIfNew = function()
@@ -1024,7 +1245,9 @@ startTutorialIfNew = function()
 	autoTutorialChecked = true
 	local matches = (profile.stats and profile.stats.matches) or 0
 	if profile.tutorialDone ~= true and matches == 0 then
-		enterLocal(false, true)
+		-- Build 44: they land in the lobby and a pop-up offers the tutorial (and its stick) or
+		-- jumping straight in; skipping it offers the first-game outfit instead.
+		Menu.tutorialPrompt()
 	end
 end
 
@@ -1060,24 +1283,55 @@ task.spawn(function()
 end)
 
 -- The in-game menu: MENU on the HUD or the held scoreboard, or Select on a gamepad.
-local function openGameMenu()
-	if mode ~= "Menu" then
-		-- A match on the pond rink also offers the way back out onto the pond (LEAVE MATCH goes
-		-- all the way to the lobby).
+-- Build 56 review: its choices are worked out from the newest state, when it opens and again on
+-- every state that arrives while it is open (refreshGameMenuRef).
+local function gameMenuChoices(): (string, { text: string, run: () -> () }?, boolean)
+	do
+		-- A pond game also offers the way back out onto the pond (LEAVE MATCH goes all the way to
+		-- the lobby). Build 56: decided from the server's own state (the kind of match this player
+		-- holds a seat in, or is waiting in line for), never from the rink: a stale "Pond" map
+		-- after a pond game no longer labels a ranked match or queue.
 		local extra = nil
-		if mode == "Match" and matchState and matchState.map == "Pond" then
-			extra = { text = "LEAVE POND GAME", run = function()
-				enterPondRef()
-			end }
+		local leaveText = if mode == "Match" then "LEAVE MATCH" else "BACK TO MENU"
+		if mode == "Match" and matchState then
+			local waitKind = if mySlot then nil else myWaitKind()
+			local kind = if mySlot then matchState.kind else waitKind
+			if not mySlot then
+				leaveText = if waitKind then "LEAVE THE LINE" else "BACK TO MENU"
+			end
+			if kind == "Pond" then
+				extra = { text = if mySlot then "LEAVE POND GAME" else "BACK TO THE POND", run = function()
+					enterPondRef()
+				end }
+			end
 		end
 		-- Build 37: mid-match, leaving is a loss (the server's forfeit rule), so the menu asks first.
 		local phase = matchState and matchState.phase
 		local underWay = mode == "Match" and mySlot ~= nil and phase ~= nil
 			and phase ~= "Waiting" and phase ~= "Countdown" and phase ~= "Final" and phase ~= "Cleanup"
-		GameMenu.open(if mode == "Match" then "LEAVE MATCH" else "BACK TO MENU", extra, underWay)
+		return leaveText, extra, underWay
+	end
+end
+local function openGameMenu()
+	if mode ~= "Menu" then
+		closeControlsTip() -- Build 54 review: one modal at a time
+		GameMenu.open(gameMenuChoices())
+	end
+end
+refreshGameMenuRef = function()
+	if mode == "Match" and GameMenu.isOpen() then
+		GameMenu.update(gameMenuChoices())
 	end
 end
 Hud.init(screen, openGameMenu)
+-- Build 49: on a phone the practice buttons sit in the top bar's band next to MENU.
+local function placeTouchRow(device: string)
+	if device == "touch" then
+		Controls.placeExtras(Hud.touchBand())
+	end
+end
+Hud.onLayout(placeTouchRow)
+placeTouchRow(InputHints.device())
 Replay.init(playerGui)
 Replay.onVote(function()
 	ActionRemote:FireServer("SkipReplay")
@@ -1100,6 +1354,48 @@ Results.init(screen, {
 	end,
 })
 Controls.setupTouch(screen)
+-- Build 50: the touch FLIP button flips the camera exactly like the flip key.
+-- Build 62: returns true when skating directions flipped with the camera ("Controls match
+-- camera"), so the touch move stick can keep a held thumb going the same way on the ice.
+Controls.onFlip = function(): boolean
+	if mode == "Match" or mode == "Pond" or isLocalMode() then
+		cameraFlip = -cameraFlip
+		return Prefs.get("matchCamera") ~= false
+	end
+	return false
+end
+-- Build 55: the touch SHOOT turns whichever way sends the blade past the puck heading up the
+-- screen (Sim.shotSpinDir). Screen up is world +X * the frame's screenForward (Controls). Only
+-- a puck the stick can reach picks the way (else the forehand), and only a predicted one: the
+-- nearest of the main puck and the pond's extras, never a stale position after a reset.
+local SPIN_PICK_RANGE = 12
+Controls.chooseSpin = function(screenForward: number): number?
+	local me: Vector3?, puck: Vector3? = nil, nil
+	if mode == "Match" or mode == "Pond" then
+		if Prediction.isPredicting() then
+			me = Prediction.skater().pos
+			puck = Prediction.nearestPuck(me :: Vector3)
+		end
+	elseif isLocalMode() and Training.isActive() then
+		me, puck = Training.playerPosition(), Training.nearestPuck()
+	end
+	if not me or not puck then
+		return nil
+	end
+	local gap = Vector3.new(puck.X - me.X, 0, puck.Z - me.Z)
+	if gap.Magnitude > SPIN_PICK_RANGE then
+		return nil
+	end
+	return Sim.shotSpinDir(me, puck, if screenForward > 0 then 0 else math.pi)
+end
+-- Build 51: a spin shot waits while the predicted stick is spun out (Match and Pond, where the
+-- server runs the stick; the drills' local sim has no meter to wait on).
+Controls.stickReady = function(): boolean
+	if mode == "Match" or mode == "Pond" then
+		return Prediction.skater().spinLock <= 0
+	end
+	return true
+end
 
 -- Settings apply the moment they change (and once for the saved copy).
 local function applySetting(name: string, value: any)
@@ -1212,6 +1508,10 @@ DailyRewards.init(screen, {
 	end,
 	onOpenChanged = function(open: boolean)
 		Controls.holdCursor("daily", open)
+		if not open then
+			-- Build 52: back onto the menu (a returning player's first card closes here).
+			task.defer(Menu.ensureFocus)
+		end
 	end,
 })
 
@@ -1245,6 +1545,18 @@ Menu.init(screen, {
 	onBuyCoins = function(key: string)
 		ShopRemote:FireServer("BuyCoins", key)
 	end,
+	-- Build 64: the one-time Starter Pack (the server checks it, then opens the Robux prompt).
+	onBuyStarter = function()
+		ShopRemote:FireServer("BuyStarter")
+	end,
+	-- Build 43: a shop item for Robux (the server checks it, then opens the Robux prompt).
+	onBuyRobux = function(id: string)
+		ShopRemote:FireServer("BuyRobux", id)
+	end,
+	-- Build 46: a code from Settings (CodeService checks it; a notice answers).
+	onRedeem = function(code: string)
+		ShopRemote:FireServer("Redeem", code)
+	end,
 	onStayTuned = function()
 		-- Build 36: the 1v1 teaser's STAY TUNED. Our own line first (Roblox's opt-in box has fixed
 		-- text), then Roblox's notification opt-in. Roblox shows it at most once a month per game,
@@ -1266,6 +1578,9 @@ Menu.init(screen, {
 			end
 		end)
 	end,
+	onSkipTier = function()
+		ShopRemote:FireServer("SkipTier") -- Build 60
+	end,
 	onOpenBox = function()
 		ShopRemote:FireServer("OpenBox")
 	end,
@@ -1276,6 +1591,10 @@ Menu.init(screen, {
 		ShopRemote:FireServer("ClaimChallenge", id)
 	end,
 	onPanel = function(name: string?)
+		Party.home = name == nil
+		if name == "Shop" then
+			ActionRemote:FireServer("ShopOpen") -- Build 51: the shop funnel
+		end
 		lobbyPanelOpen = name == "Locker" or name == "Shop"
 		lobbyStatsOpen = name == "Stats"
 	end,
@@ -1304,6 +1623,9 @@ GameMenu.init(screen, {
 	onLeave = enterMenu,
 	onOpenChanged = function(open: boolean)
 		Controls.holdCursor("menu", open)
+		-- Build 54: the menu and Settings own the controller, keys and touch while open; the skater
+		-- gets nothing (the match runs on). GameMenu.close runs on every way out, mode changes too.
+		Controls.block("menu", open)
 	end,
 	onClosing = function()
 		Menu.closeSettingsOverlay()
@@ -1319,6 +1641,12 @@ localPlayer:GetAttributeChangedSignal("DataNotice"):Connect(refreshNotice)
 local Pad = InputHints.Pad
 UserInputService.InputBegan:Connect(function(input: InputObject, processed: boolean)
 	lastUiInput = os.clock()
+	-- Build 52: a D-pad press on the menu with nothing selected selects the main button.
+	if mode == "Menu" and (input.KeyCode == Enum.KeyCode.DPadUp or input.KeyCode == Enum.KeyCode.DPadDown
+		or input.KeyCode == Enum.KeyCode.DPadLeft or input.KeyCode == Enum.KeyCode.DPadRight)
+	then
+		Menu.ensureFocus()
+	end
 	-- Controller in the menus: B goes back a step, LB / RB walk the top tabs.
 	if input.KeyCode == Enum.KeyCode.ButtonB then
 		if DailyRewards.isOpen() then
@@ -1330,15 +1658,23 @@ UserInputService.InputBegan:Connect(function(input: InputObject, processed: bool
 				GameMenu.close()
 			end
 			return
+		elseif controlsTip then
+			-- Build 54: B closes the controls tip (as NOT NOW does), and only that: Controls is
+			-- blocked while the card is up, so the same press can't also stop the skater.
+			closeControlsTip()
+			return
 		elseif mode == "Menu" and Menu.padBack() then
 			return
 		end
 	end
-	if mode == "Menu" and (input.KeyCode == Enum.KeyCode.ButtonL1 or input.KeyCode == Enum.KeyCode.ButtonR1) then
+	-- Build 54: in a match too, while the in-game menu (and its Settings) is open: there LB / RB
+	-- walk the Settings pages and never reach the stick (Controls is blocked while it is open).
+	if (mode == "Menu" or GameMenu.isOpen()) and (input.KeyCode == Enum.KeyCode.ButtonL1 or input.KeyCode == Enum.KeyCode.ButtonR1) then
 		Menu.cycleTab(if input.KeyCode == Enum.KeyCode.ButtonL1 then -1 else 1)
 		return
 	end
-	if (Prefs.matches("board", input) or input.KeyCode == Pad.board) and mode ~= "Menu" then
+	-- Build 54 review: the D-pad moves Settings sliders while the menu is open, so it doesn't open the board then.
+	if (Prefs.matches("board", input) or (input.KeyCode == Pad.board and not GameMenu.isOpen())) and mode ~= "Menu" then
 		-- Holding the scoreboard key frees the cursor so MENU / SETTINGS can be clicked.
 		Controls.holdCursor("board", true)
 		if mode == "Match" then
@@ -1358,12 +1694,16 @@ UserInputService.InputBegan:Connect(function(input: InputObject, processed: bool
 	if processed then
 		return
 	end
+	-- Build 54: nothing on the ice answers while a menu holds the controls (X, Y, R3, the D-pad).
+	if Controls.isBlocked() then
+		return
+	end
 	if input.KeyCode == Enum.KeyCode.F2 then
 		debugOn = not debugOn
 		if not debugOn then
 			Hud.setDebug(nil)
 		end
-	elseif (Prefs.matches("flip", input) or input.KeyCode == Enum.KeyCode.ButtonR1) and (mode == "Match" or mode == "Pond" or isLocalMode()) then
+	elseif (Prefs.matches("flip", input) or input.KeyCode == Pad.flip) and (mode == "Match" or mode == "Pond" or isLocalMode()) then
 		cameraFlip = -cameraFlip
 	elseif (Prefs.matches("reset", input) or input.KeyCode == Pad.reset) and isLocalMode() then
 		Training.resetPuck()
@@ -1389,8 +1729,12 @@ UserInputService.InputChanged:Connect(function(input: InputObject, processed: bo
 		or (kind == Enum.UserInputType.Gamepad1 and input.Position.Magnitude > 0.3) then
 		lastUiInput = os.clock()
 	end
+	-- Build 52: so does pushing the left stick (it never needs a bumper press first).
+	if mode == "Menu" and input.KeyCode == Enum.KeyCode.Thumbstick1 and input.Position.Magnitude > 0.5 then
+		Menu.ensureFocus()
+	end
 	if not processed and input.UserInputType == Enum.UserInputType.MouseWheel and input.Position.Z ~= 0 then
-		if mode ~= "Menu" then
+		if mode ~= "Menu" and not Controls.isBlocked() then
 			Prefs.set("zoom", CameraRig.zoomBy(if input.Position.Z > 0 then -1 else 1))
 		end
 	end
@@ -1411,6 +1755,10 @@ if RunService:IsStudio() then
 		local what = localPlayer:GetAttribute("DevEnter")
 		if what == "Match" then
 			enterMatch()
+		elseif what == "PondMatch" then
+			enterMatch("PlayPond") -- Build 56: as the pond's queue ring does
+		elseif what == "GameMenu" then
+			openGameMenu() -- Build 56: to read the leave labels in tests
 		elseif what == "Practice" then
 			enterLocal(false)
 		elseif what == "Tutorial" then
@@ -1423,16 +1771,52 @@ if RunService:IsStudio() then
 			Menu.open(string.sub(what, 6))
 		elseif type(what) == "string" and string.sub(what, 1, 6) == "Drill:" then
 			Training.devJump(tonumber(string.sub(what, 7)) or 1)
+		elseif what == "ControlsTip" then
+			-- Build 49: the one-time card the tutorial ends with, without playing all the drills.
+			Prefs.set("controlsTipSeen", false)
+			showControlsTip()
 		end
 	end)
 end
 
 uiReady = true
+-- Build 44: the lobby party bar (bottom right) and the party's skaters beside yours.
+Party.init(screen, {
+	toast = function(text: string, good: boolean?)
+		Hud.toast(text, good ~= false, 3)
+	end,
+	onFollow = function(action: string)
+		enterMatch(action)
+	end,
+	inLobby = function(): boolean
+		return mode == "Menu"
+	end,
+})
+-- Build 52: the menu's controller focus also knows the cards drawn over it.
+Menu.modalLayer = function(): (GuiObject?, GuiObject?)
+	local layer, focus = DailyRewards.focusLayer()
+	if layer then
+		return layer, focus
+	end
+	return Party.focusLayer()
+end
+Menu.sideLayer = Party.inviteLayer
+-- A controller picked up or plugged in while the menu is up gets the focus straight away.
+UserInputService.GamepadConnected:Connect(function()
+	task.defer(Menu.ensureFocus)
+end)
+UserInputService.LastInputTypeChanged:Connect(function(t: Enum.UserInputType)
+	if string.sub(t.Name, 1, 7) == "Gamepad" then
+		Menu.ensureFocus()
+	end
+end)
+
 if profile then
 	Menu.setProfile(profile)
 end
 if matchState then
 	Hud.setScores(matchState.scores[1], matchState.scores[2])
+	Looks.setScore(matchState.scores[1] or 0, matchState.scores[2] or 0)
 	refreshIdentities()
 end
 ActionRemote:FireServer("Hello")
@@ -1475,11 +1859,28 @@ RunService.PreRender:Connect(function(dt: number)
 	end
 
 	if mode == "Menu" then
+		-- Build 57: back from a pond 3v3, stop drawing the pond round the big rink (this branch
+		-- returns before the match path's Pond.watch).
+		Pond.watch(false)
+		Fx.setPondPuck(false)
 		-- Lobby: the player's skater idles on the mat.
 		local bob = math.sin(clock * 2) * 0.06
 		Looks.pose(lobbyRig, lobby.stand * CFrame.new(0, bob, 0) * CFrame.Angles(0, lobbyYaw + math.sin(clock * 0.6) * 0.08, 0))
+		Party.updateLobby(if lobbyStatsOpen then nil else lobby.stand, clock)
+		Looks.setScore(0, 0)
+		Party.setVisible(Party.home and Menu.isVisible() and not lobbyPanelOpen)
 		-- Build 36: CAREER STATS swoops in close on the skater (narrower lens too, for the zoom).
-		CameraRig.fixed(camera, dt, if lobbyStatsOpen then lobby.statsCamera elseif lobbyPanelOpen then lobby.panelCamera else lobby.camera, if lobbyStatsOpen then 40 else 46)
+		-- Build 50: on phones the home column covers the middle of the screen, so the camera turns
+		-- a little to the left until the skater sits in the open space right of it (Menu.lobbyFocusX).
+		-- An angle a to the left puts the camera's old centre at tan(a) / tan(half-width FOV) across.
+		local lobbyShot = if lobbyStatsOpen then lobby.statsCamera elseif lobbyPanelOpen then lobby.panelCamera else lobby.camera
+		local focusX = if lobbyStatsOpen or lobbyPanelOpen then nil else Menu.lobbyFocusX()
+		if focusX then
+			local vp = camera.ViewportSize
+			local tanH = math.tan(math.rad(46) / 2) * vp.X / math.max(vp.Y, 1)
+			lobbyShot = lobby.camera * CFrame.new(0, 0, 1.5) * CFrame.Angles(0, math.atan((2 * focusX - 1) * tanH), 0)
+		end
+		CameraRig.fixed(camera, dt, lobbyShot, if lobbyStatsOpen then 40 else 46)
 		for slot = 1, Protocol.SLOTS do
 			views[slot]:setVisible(false)
 		end
@@ -1487,6 +1888,8 @@ RunService.PreRender:Connect(function(dt: number)
 		return
 	end
 
+	Party.updateLobby(nil, clock)
+	Party.setVisible(false)
 	accumulator = math.min(accumulator + dt, TICK * MAX_STEPS_PER_FRAME)
 	while accumulator >= TICK do
 		accumulator -= TICK
@@ -1547,6 +1950,13 @@ RunService.PreRender:Connect(function(dt: number)
 			Prediction.renderOthers(alpha, dt, renderStates)
 		end
 	end
+	-- Build 57: a pond 3v3 is played on the shared pond's big rink: its players keep seeing
+	-- everyone skating outside (Pond.renderWatch), and its puck is the pond's plain black one,
+	-- the same puck the skaters outside see through the boards.
+	local pondGame = mode == "Match" and matchState ~= nil and matchState.kind == "Pond" and matchState.map == "Pond"
+	Pond.watch(pondGame)
+	Pond.renderWatch(dt, renderClock)
+	Fx.setPondPuck(pondGame)
 
 	local focusSlot = if mode == "Match" then mySlot else 1
 	if mode == "Match" and mySlot and Prediction.isPredicting() then
@@ -1620,6 +2030,10 @@ RunService.PreRender:Connect(function(dt: number)
 	end
 	if celebrateSlot and renderStates[celebrateSlot].visible then
 		Fx.setSpot(renderStates[celebrateSlot].x, renderStates[celebrateSlot].z)
+	elseif isLocalMode() and Fx.celebrating() and renderStates[1].visible then
+		-- Build 44: in practice and the tutorial the spotlight follows you (it used to stay on the
+		-- net, where the goal was scored), as it follows the scorer in a match.
+		Fx.setSpot(renderStates[1].x, renderStates[1].z)
 	end
 	if podium then
 		-- Park the puck under the ice so it doesn't sit in the line-up shot.

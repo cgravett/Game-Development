@@ -61,6 +61,8 @@ local objective: Frame
 local objectiveText: TextLabel
 local objectiveStep: TextLabel
 local objectiveDismissed: string? = nil -- the card title the player closed with X
+local skipButton: TextButton -- Build 51: SKIP on the drill card during the tutorial
+local skipRun: (() -> ())? = nil
 local debugLabel: TextLabel
 local map: Frame
 local mapDots: { Frame } = {}
@@ -151,8 +153,10 @@ function Hud.init(screen: ScreenGui, onMenu: () -> ())
 	teamChip(Config.Teams[1].Abbrev, AWAY, 0)
 	scoreA = scoreCell(100)
 	local clockCell = block(152, 88, Color3.fromRGB(14, 20, 40), 0.06)
+	-- Build 46: upright Sarpanch. Its Heavy Italic draws ":" as a single dot, so 0:45 read as
+	-- "0.45" (checked side by side in Studio).
 	clockLabel = Ui.label("5:00", 30, nil, Color3.new(1, 1, 1), {
-		FontFace = Ui.SportItalic,
+		FontFace = Ui.Sport,
 		Size = UDim2.fromScale(1, 1),
 		Parent = clockCell,
 	})
@@ -427,6 +431,7 @@ function Hud.init(screen: ScreenGui, onMenu: () -> ())
 	})
 	-- X closes the card (free the cursor first); it stays closed until the next drill's card.
 	local close = Ui.button("X", {
+		Name = "Close",
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, -6, 0, 6),
 		Size = UDim2.fromOffset(24, 24),
@@ -441,6 +446,26 @@ function Hud.init(screen: ScreenGui, onMenu: () -> ())
 		objective.Visible = false
 	end)
 	Ui.corner(12).Parent = close
+	-- Build 51: SKIP, left of the X, only during the tutorial (Hud.setSkip): straight back to the
+	-- lobby and its PLAY button (vault: "First-Time User Experience and Onboarding", skippable).
+	skipButton = Ui.button("SKIP", {
+		Name = "Skip",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -36, 0, 6),
+		Size = UDim2.fromOffset(56, 24),
+		TextSize = 13,
+		Font = Enum.Font.GothamBlack,
+		BackgroundColor3 = Color3.fromRGB(70, 80, 104),
+		TextColor3 = Color3.fromRGB(255, 255, 255),
+		ZIndex = 3,
+		Visible = false,
+		Parent = objective,
+	}, function()
+		local run = skipRun
+		if run then
+			run()
+		end
+	end)
 	objectiveText = Ui.label("", 16, Theme.BodyFont, Color3.fromRGB(40, 44, 58), {
 		Position = UDim2.fromOffset(14, 32),
 		Size = UDim2.new(1, -28, 0, 0),
@@ -523,34 +548,95 @@ function Hud.init(screen: ScreenGui, onMenu: () -> ())
 
 	applyDevice()
 	InputHints.onChanged(applyDevice)
+	-- Build 49: the phone's top row follows the UI scale, Roblox's top bar and the minimap size.
+	local guiScale = screen:FindFirstChildOfClass("UIScale")
+	if guiScale then
+		guiScale:GetPropertyChangedSignal("Scale"):Connect(applyDevice)
+	end
+	GuiService:GetPropertyChangedSignal("TopbarInset"):Connect(applyDevice)
 end
 
--- Places the controls for the device in use. On a phone the MENU button goes top left, out of
--- the right thumb's way.
+-- Build 49: the phone's top row for our own buttons, in real pixels: inside the band Roblox's
+-- top bar uses (so never under its logo, menu or chat buttons, nor where the chat window drops
+-- down), right of the score bug and just left of the minimap. `outer` is the screen-wide UI
+-- scale, to turn pixels into this GUI's units. Controls lays the practice buttons out from it.
+export type TouchBand = { outer: number, top: number, h: number, right: number, menuW: number, gap: number }
+-- Runs fn(device) whenever applyDevice has placed the controls again (Main moves the practice
+-- buttons with MENU).
+local bandListeners: { (string) -> () } = {}
+function Hud.onLayout(fn: (string) -> ())
+	table.insert(bandListeners, fn)
+end
+
+function Hud.touchBand(): TouchBand
+	local guiScale = hudScreen and hudScreen:FindFirstChildOfClass("UIScale")
+	local outer = if guiScale and guiScale.Scale > 0 then guiScale.Scale else 1
+	local inset = GuiService.TopbarInset
+	local bandH = if inset.Height > 0 then inset.Height else 58
+	local h = math.clamp(bandH - 14, 36, 44)
+	local map = MAP_W * outer * (if mapScale then mapScale.Scale else 1)
+	return {
+		outer = outer,
+		top = inset.Min.Y + math.floor((bandH - h) / 2),
+		h = h,
+		right = 12 * outer + map + 10,
+		menuW = 82,
+		gap = 6,
+	}
+end
+
+-- Places the controls for the device in use. On a phone the MENU button goes in the top bar's
+-- band at the right, out of the right thumb's way and clear of Roblox's own buttons.
 function applyDevice()
 	if not menuButton then
 		return
 	end
 	local device = InputHints.device()
-	if device == "touch" then
-		menuButton.AnchorPoint = Vector2.new(0, 0)
-		menuButton.Position = UDim2.fromOffset(12, 64)
-		menuButton.Size = UDim2.fromOffset(100, 44)
-		objective.Size = UDim2.new(0.5, 0, 0, 0)
-	else
-		menuButton.AnchorPoint = Vector2.new(1, 1)
-		menuButton.Position = UDim2.new(1, -12, 1, -54)
-		menuButton.Size = UDim2.fromOffset(84, 34)
-		objective.Size = UDim2.fromOffset(440, 0)
+	local close = objective:FindFirstChild("Close") :: GuiObject
+	local phoneScale = objective:FindFirstChild("PhoneScale") :: UIScale
+	if not phoneScale then
+		phoneScale = Instance.new("UIScale")
+		phoneScale.Name = "PhoneScale"
+		phoneScale.Parent = objective
 	end
 	-- Top centre on every device: the score bug is hidden in practice, and down the sides the
 	-- card would cover the drill rings.
 	objective.AnchorPoint = Vector2.new(0.5, 0)
 	objective.Position = UDim2.new(0.5, 0, 0, 12)
+	if device == "touch" then
+		-- Build 49: MENU sits in the top bar's band, right of the score bug and left of the
+		-- minimap, in real pixels (44 tall). It used to sit at (12, 64) units, right under
+		-- Roblox's logo button and where Roblox's chat window drops down.
+		local band = Hud.touchBand()
+		menuButton.AnchorPoint = Vector2.new(1, 0)
+		menuButton.Position = UDim2.new(1, -band.right / band.outer, 0, band.top / band.outer)
+		menuButton.Size = UDim2.fromOffset(band.menuW / band.outer, band.h / band.outer)
+		-- The hint card goes just under the band, clear of MENU and the practice buttons, and
+		-- grows to 85% of its design size on screen (the screen-wide scale left its text near
+		-- 9 px and its X at 14 px).
+		phoneScale.Scale = 0.85 / band.outer
+		objective.Size = UDim2.fromOffset(360, 0)
+		objective.Position = UDim2.new(0.5, 0, 0, (band.top + band.h + 8) / band.outer)
+		close.Size = UDim2.fromOffset(30, 30)
+		skipButton.Size = UDim2.fromOffset(66, 30)
+		skipButton.Position = UDim2.new(1, -42, 0, 6)
+	else
+		menuButton.AnchorPoint = Vector2.new(1, 1)
+		menuButton.Position = UDim2.new(1, -12, 1, -54)
+		menuButton.Size = UDim2.fromOffset(84, 34)
+		objective.Size = UDim2.fromOffset(440, 0)
+		phoneScale.Scale = 1
+		close.Size = UDim2.fromOffset(24, 24)
+		skipButton.Size = UDim2.fromOffset(56, 24)
+		skipButton.Position = UDim2.new(1, -36, 0, 6)
+	end
 	holdTab.Visible = device ~= "touch"
 	holdTab.Text = if device == "pad" then `PRESS {string.upper(InputHints.padName(InputHints.Pad.menu))}` else "HOLD TAB"
 	if idleShown > 0 then
 		Hud.idleWarning(idleShown, true)
+	end
+	for _, fn in bandListeners do
+		task.spawn(fn, device)
 	end
 end
 
@@ -773,6 +859,7 @@ end
 
 function Hud.setMinimapScale(scale: number)
 	mapScale.Scale = scale
+	applyDevice() -- Build 49: the phone's top row keeps clear of the minimap
 end
 
 function Hud.setMeterLook(scale: number, opacity: number)
@@ -958,6 +1045,15 @@ function Hud.setDebug(text: string?)
 	debugLabel.Visible = text ~= nil
 	if text then
 		debugLabel.Text = text
+	end
+end
+
+-- Build 51: SKIP on the drill card while fn is set (the tutorial); nil hides it.
+function Hud.setSkip(fn: (() -> ())?)
+	skipRun = fn
+	if skipButton then
+		skipButton.Visible = fn ~= nil
+		objectiveStep.Size = UDim2.new(1, if fn then -110 else -44, 0, 16)
 	end
 end
 

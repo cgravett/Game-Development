@@ -9,7 +9,8 @@
 
 local LoginRewards = {}
 
-LoginRewards.Track = { 350, 500, 750, 1000, 1250, 1500, 2000 }
+-- Build 46: doubled (the user's call; was 350, 500, 750, 1000, 1250, 1500, 2000).
+LoginRewards.Track = { 700, 1000, 1500, 2000, 2500, 3000, 4000 }
 LoginRewards.GraceDays = 0 -- days that can be missed without losing the streak
 LoginRewards.ResetOffsetHours = 0 -- 00:00 UTC
 

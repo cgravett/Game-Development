@@ -285,6 +285,31 @@ local PULSE: { [string]: { [string]: { any } } } = {
 		Gems = { Color3.fromRGB(255, 247, 209), Color3.fromRGB(255, 200, 70), NOVA_BEAT, 1.5 },
 		TrophyGem = { Color3.fromRGB(255, 247, 209), Color3.fromRGB(255, 200, 70), NOVA_BEAT, 0.7 },
 	},
+	-- Build 44: four coin-shop sticks are animated too (prices unchanged). The bolt flickers white
+	-- hot and crackles; the Rock Axe's pickups throb to a beat and throw embers; the Rocket Pop's
+	-- drips and top shimmer in a cold mist; the bamboo leaves sway in colour and shed leaves.
+	Thunderbolt = {
+		Bolt = { Color3.fromRGB(255, 219, 31), Color3.fromRGB(255, 252, 225), 11, 0 },
+		GlowStripe = { Color3.fromRGB(255, 219, 31), Color3.fromRGB(150, 120, 10), 5.5, 0.6 },
+		Collar = { Color3.fromRGB(255, 219, 31), Color3.fromRGB(255, 252, 225), 11, 1.4 },
+	},
+	RockAxe = {
+		Pickups = { Color3.fromRGB(26, 26, 31), Color3.fromRGB(255, 110, 30), 7, 0 },
+		Pegs = { Color3.fromRGB(204, 209, 219), Color3.fromRGB(255, 200, 120), 7, 0.8 },
+	},
+	-- Build 45: the Rocket Pop and Bamboo are still again (no pulse, mist or falling leaves).
+	-- Build 47 animated outfits: the Molten Core's cracks throb orange to yellow; the Disco Fever's
+	-- four tile sets each swing between two colours, a quarter beat apart, so the colours chase.
+	Molten = {
+		Lava = { Color3.fromRGB(255, 80, 10), Color3.fromRGB(255, 214, 70), 2.6, 0 },
+		Glow = { Color3.fromRGB(255, 150, 30), Color3.fromRGB(255, 240, 150), 2.6, 1.2 },
+	},
+	Disco = {
+		TileA = { Color3.fromRGB(255, 40, 180), Color3.fromRGB(0, 230, 255), 4.4, 0 },
+		TileB = { Color3.fromRGB(0, 230, 255), Color3.fromRGB(255, 220, 40), 4.4, math.pi / 2 },
+		TileC = { Color3.fromRGB(255, 220, 40), Color3.fromRGB(150, 60, 255), 4.4, math.pi },
+		TileD = { Color3.fromRGB(150, 60, 255), Color3.fromRGB(255, 40, 180), 4.4, math.pi * 1.5 },
+	},
 }
 
 -- A PULSE colour: a fixed Color3, or one of the item's own colours.
@@ -299,6 +324,10 @@ local function pulseTint(v: any, main: Color3?, accent: Color3?): Color3
 		return a:Lerp(Color3.new(0, 0, 0), 0.55)
 	elseif v == "main" then
 		return main or a
+	elseif v == "mainHot" then
+		return (main or a):Lerp(Color3.new(1, 1, 1), 0.55)
+	elseif v == "mainDim" then
+		return (main or a):Lerp(Color3.new(0, 0, 0), 0.5)
 	end
 	return a
 end
@@ -306,7 +335,8 @@ end
 -- Back bling regions that float: each bobs (bob = 1) and may spin about `axis` through its own
 -- centre at `rate` radians a second. Every such region is modelled centred on its pivot, so its
 -- bounding-box centre (the row's offset) is the point it turns about.
-local BACK_ANIM: { [string]: { [string]: { axis: Vector3?, rate: number?, bob: number?, pivot: Vector3?, swing: number? } } } = {
+type Moves = { axis: Vector3?, rate: number?, bob: number?, pivot: Vector3?, swing: number? }
+local BACK_ANIM: { [string]: { [string]: Moves } } = {
 	NovaReactor = {
 		Core = { bob = 1 },
 		CoreShell = { bob = 1 },
@@ -334,6 +364,10 @@ local BACK_ANIM: { [string]: { [string]: { axis: Vector3?, rate: number?, bob: n
 		RingGlow = { axis = Vector3.new(0, 0.9759, -0.2182), rate = 1.1, bob = 1 },
 	},
 	-- The planet (and its ring) and the moon orbit the head round the tilted track.
+	-- Build 45: the durag's tails sway side to side about the knot at the nape.
+	Durag = {
+		Tails = { axis = Vector3.zAxis, rate = 2.4, swing = 0.12, pivot = Vector3.new(0, -0.82, 1.7) },
+	},
 	OrbitCrown = {
 		Planet = { axis = Vector3.new(0, 0.9287, 0.3709), rate = 0.9, pivot = Vector3.new(0, 0.85, 0.03) },
 		PlanetRing = { axis = Vector3.new(0, 0.9287, 0.3709), rate = 0.9, pivot = Vector3.new(0, 0.85, 0.03) },
@@ -341,6 +375,187 @@ local BACK_ANIM: { [string]: { [string]: { axis: Vector3?, rate: number?, bob: n
 	},
 }
 local BOB_AMP, BOB_RATE = 0.09, 2.2
+
+-- Build 43: the shop's legendary hats, hair and face items move. Keyed by the item's Catalog
+-- style (else its id), then the HEADWEAR region:
+-- pulse = { a, b, rate, phase } (PULSE tints), moves = a BACK_ANIM row (pivot relative to the
+-- head centre), material = a new material, sparkle = a tint for glints (players in the world
+-- see them; ViewportFrames draw no particles), embers = a tint for rising sparks, glint = a
+-- shine that sweeps across the lens (it shows in the shop's pictures too).
+type ItemFx = { pulse: { any }?, moves: Moves?, material: Enum.Material?, sparkle: any?, embers: any?, glint: boolean? }
+local ITEM_FX: { [string]: { [string]: ItemFx } } = {
+	starshades = {
+		StarFrame = { pulse = { "main", "mainHot", NOVA_BEAT, 0 } },
+		StarLens = { pulse = { Color3.fromRGB(36, 30, 60), "mainDim", NOVA_BEAT, math.pi }, sparkle = "mainHot", glint = true },
+	},
+	goggles = {
+		GogglesLens = { pulse = { Color3.fromRGB(255, 148, 40), Color3.fromRGB(255, 222, 96), 2.4, 0 }, sparkle = Color3.fromRGB(255, 250, 230), glint = true },
+	},
+	-- The melon lid rocks side to side on the head, like it's balanced there.
+	melon = {
+		Rind = { moves = { axis = Vector3.zAxis, rate = 2.6, swing = 0.08, pivot = Vector3.new(0, 0, 0.05) } },
+		Stripes = { moves = { axis = Vector3.zAxis, rate = 2.6, swing = 0.08, pivot = Vector3.new(0, 0, 0.05) } },
+		Pith = { moves = { axis = Vector3.zAxis, rate = 2.6, swing = 0.08, pivot = Vector3.new(0, 0, 0.05) } },
+		Flesh = { moves = { axis = Vector3.zAxis, rate = 2.6, swing = 0.08, pivot = Vector3.new(0, 0, 0.05) }, sparkle = Color3.fromRGB(255, 150, 160) },
+		Seeds = { moves = { axis = Vector3.zAxis, rate = 2.6, swing = 0.08, pivot = Vector3.new(0, 0, 0.05) } },
+	},
+	-- The crown floats and turns slowly; its gems glow.
+	crown = {
+		Gold = { moves = { axis = Vector3.yAxis, rate = 0.8, bob = 1, pivot = Vector3.new(0, 1.4, 0.04) } },
+		Gems = { moves = { axis = Vector3.yAxis, rate = 0.8, bob = 1, pivot = Vector3.new(0, 1.4, 0.04) }, pulse = { "accent", "accentHot", NOVA_BEAT * 1.5, 0 }, sparkle = "accentHot" },
+		Velvet = { moves = { axis = Vector3.yAxis, rate = 0.8, bob = 1, pivot = Vector3.new(0, 1.4, 0.04) } },
+		Fur = { moves = { axis = Vector3.yAxis, rate = 0.8, bob = 1, pivot = Vector3.new(0, 1.4, 0.04) } },
+	},
+	-- The quiff bounces at the hairline; the curls jiggle.
+	quiff = {
+		Quiff = { moves = { axis = Vector3.xAxis, rate = 3.2, swing = 0.1, pivot = Vector3.new(0, 1.2, -0.2) }, sparkle = "mainHot" },
+	},
+	curly = {
+		Curls = { moves = { axis = Vector3.zAxis, rate = 3.6, swing = 0.05, bob = 0.4, pivot = Vector3.new(0, 0, 0.05) }, sparkle = "mainHot" },
+	},
+	-- The new hair: flames and a starry puff, in their own colours.
+	firespikes = {
+		Spikes = { material = Enum.Material.Neon, pulse = { "main", "accent", 4.5, 0 }, embers = Color3.fromRGB(255, 200, 80) },
+	},
+	starpuff = {
+		Puff = { pulse = { "main", "mainHot", 1.8, 0 }, sparkle = "accentHot" },
+	},
+}
+
+-- Build 43: twinkling glints round a piece (ParticleEmitter's own default sparkle texture).
+local function sparkle(p: BasePart, color: Color3, rate: number?, size: number?): ParticleEmitter
+	local e = Instance.new("ParticleEmitter")
+	e.Name = "Sparkle"
+	e.Rate = rate or 3
+	e.Lifetime = NumberRange.new(0.4, 0.8)
+	e.Speed = NumberRange.new(0.2, 0.6)
+	e.SpreadAngle = Vector2.new(180, 180)
+	e.Rotation = NumberRange.new(0, 360)
+	e.LightEmission = 1
+	e.LightInfluence = 0
+	e.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.4, size or 0.14), NumberSequenceKeypoint.new(1, 0) })
+	e.Color = ColorSequence.new(color)
+	e.Parent = p
+	return e
+end
+
+-- Build 43: sparks drifting up off a piece.
+local function embersOn(p: BasePart, color: Color3, rate: number?): ParticleEmitter
+	local e = Instance.new("ParticleEmitter")
+	e.Name = "Embers"
+	e.Rate = rate or 6
+	e.Lifetime = NumberRange.new(0.5, 1.0)
+	e.Speed = NumberRange.new(0.8, 1.6)
+	e.SpreadAngle = Vector2.new(30, 30)
+	e.EmissionDirection = Enum.NormalId.Top
+	e.Acceleration = Vector3.new(0, 2, 0)
+	e.LightEmission = 1
+	e.LightInfluence = 0
+	e.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.14), NumberSequenceKeypoint.new(1, 0) })
+	e.Color = ColorSequence.new(color, Color3.fromRGB(255, 70, 20))
+	e.Parent = p
+	return e
+end
+
+-- Build 44: the Galaxy Puff. A big round afro (a core ball wrapped in rings of overlapping coils),
+-- every ball painted with the Galaxy Body's nebula (GALAXY_TEXTURE).
+-- Build 45: it no longer bobs, and has no aura or sparkles (the user wanted it still). Placed relative to the head centre; the face stays clear (no coils low at the front).
+-- `add`, `spinOf` and `pulses` are the rig builder's own.
+-- Build 44: the Mini Scoreboard shows the real score of the match being played (blue away
+-- score on the left under the blue bar, red home score on the right, as seen from behind; 0 - 0
+-- out of a match). Its printed digits are hidden and a screen face carries the numbers. Every
+-- board in the place updates at once from Looks.setScore (Main.client, on each state update).
+Looks.scoreNow = { 0, 0 }
+Looks.scoreLabels = setmetatable({}, { __mode = "k" }) :: { [TextLabel]: boolean }
+local function scoreText(a: number, b: number): string
+	return `<font color="#3C8CFF">{a}</font><font color="#FFC428"> - </font><font color="#FF4040">{b}</font>`
+end
+function Looks.setScore(a: number, b: number)
+	if Looks.scoreNow[1] == a and Looks.scoreNow[2] == b then
+		return
+	end
+	Looks.scoreNow = { a, b }
+	for l in Looks.scoreLabels do
+		if l.Parent then
+			l.Text = scoreText(a, b)
+		else
+			Looks.scoreLabels[l] = nil
+		end
+	end
+end
+function Looks.liveScoreboard(model: Model, add: (BasePart, CFrame) -> (), shift: Vector3)
+	local digits = model:FindFirstChild("Digits")
+	if digits and digits:IsA("BasePart") then
+		digits.Transparency = 1
+	end
+	local face = part(model, "ScoreFace", Vector3.new(1.62, 0.56, 0.02), Color3.fromRGB(10, 10, 14), "box", Enum.Material.SmoothPlastic)
+	face.Transparency = 1
+	face.CastShadow = false
+	add(face, CFrame.new(Vector3.new(0, 2.66, 2.56) + shift))
+	local gui = Instance.new("SurfaceGui")
+	gui.Face = Enum.NormalId.Back
+	gui.SizingMode = Enum.SurfaceGuiSizingMode.PixelsPerStud
+	gui.PixelsPerStud = 100
+	gui.LightInfluence = 0
+	gui.Brightness = 2
+	gui.Parent = face
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Size = UDim2.fromScale(1, 1)
+	l.Font = Enum.Font.Arcade
+	l.TextScaled = true
+	l.RichText = true
+	l.TextColor3 = Color3.new(1, 1, 1)
+	l.Text = scoreText(Looks.scoreNow[1], Looks.scoreNow[2])
+	l.Parent = gui
+	Looks.scoreLabels[l] = true
+end
+
+function Looks.galaxyAfro(model: Model, add: (BasePart, CFrame) -> (), spinOf: { [BasePart]: any }, pulses: { any }, main: Color3, accent: Color3)
+	local hy = Looks.HEAD_Y
+	local centre = Vector3.new(0, hy + 1.15, 0.05 + 0.45) -- (head centre z is HEAD_Z = 0.05)
+	local rx, ry, rz = 2.45, 1.8, 2.25
+	local function galaxyBall(name: string, size: Vector3, at: Vector3)
+		local p = part(model, name, size, Color3.fromRGB(255, 255, 255), "ball", Enum.Material.SmoothPlastic)
+		for _, faceId in Enum.NormalId:GetEnumItems() do
+			local decal = Instance.new("Decal")
+			decal.Texture = GALAXY_TEXTURE
+			decal.Face = faceId
+			decal.Parent = p
+		end
+		add(p, CFrame.new(at))
+		return p
+	end
+	-- Build 45b: no twinkling sparkles either; the Galaxy Puff is a still item now (the user:
+	-- "doesn't need to be animated"). The nebula paint carries the look on its own.
+	galaxyBall("Puff", Vector3.new(rx * 2, ry * 2, rz * 2), centre)
+	-- Rings of coils: { elevation (radians), how many round, ball size }. Angle 0 is the back of
+	-- the head (+Z); coils within `gap` of the front are left off the low rings, framing the face.
+	local rings = {
+		{ -0.75, 8, 1.3, 1.7 }, -- low at the back and sides, over the ears
+		{ -0.38, 9, 1.55, 1.25 },
+		{ -0.15, 7, 1.15, 0 }, -- the hairline across the forehead
+		{ 0.05, 11, 1.75, 0.9 },
+		{ 0.55, 10, 1.7, 0 },
+		{ 1.0, 6, 1.6, 0 },
+	}
+	for r, ring in rings do
+		local elev, count, size, gap = ring[1], ring[2], ring[3], ring[4]
+		for i = 0, count - 1 do
+			local a = (i + (r % 2) * 0.5) / count * math.pi * 2
+			local fromFront = math.abs(((a - math.pi) + math.pi) % (math.pi * 2) - math.pi)
+			if fromFront >= gap then
+				-- A small, steady wobble in size so the coils don't look stamped out.
+				local s = size * (0.9 + 0.12 * math.sin(i * 2.3 + r * 1.7))
+				local dir = Vector3.new(math.cos(elev) * math.sin(a), math.sin(elev), math.cos(elev) * math.cos(a))
+				local at = centre + Vector3.new(dir.X * rx, dir.Y * ry, dir.Z * rz) * 0.9
+				galaxyBall("Coil", Vector3.new(s, s, s), at)
+			end
+		end
+	end
+	galaxyBall("Coil", Vector3.new(1.8, 1.8, 1.8), centre + Vector3.new(0, ry * 0.95, 0.1))
+	-- Build 45: no glassy ForceField aura round the afro any more (the user disliked it).
+end
 
 -- Outfits (assets/outfits/outfits.py, built in Blender): a modelled body that takes the place of
 -- the primitive jersey drum, shoulders, bands, collar, pants and hem. The templates are MeshParts
@@ -352,7 +567,7 @@ type Outfit = {
 	parts: { { any } },
 	cuff: Color3, -- glove cuffs
 	hood: boolean?, -- covers the head: no hat or hair is drawn
-	fx: string?, -- "stars" (twinkling inside the body), "wisps" (rising from the hem) or "nova" (motes off the hover ring)
+	fx: string?, -- "stars" (twinkling inside the body), "wisps" (rising from the hem), "nova" (motes off the hover ring), "embers" or "disco" (Build 47)
 	mesh: string?, -- Build 34: another outfit's meshes in new colours (Mystery Box outfits)
 }
 local REPLACED_BY_OUTFIT = { Hem = true, Pants = true, Jersey = true, Shoulders = true, Band = true, Band2 = true, Band3 = true, Collar = true }
@@ -478,6 +693,119 @@ OUTFITS.SlimeSnowman = {
 	},
 }
 
+-- Build 47: the coin-shop outfits (assets/outfits/outfits5.py, out_b47; rows from outfits_info.json).
+OUTFITS.Tracksuit = {
+	cuff = Color3.fromRGB(18, 140, 150),
+	parts = {
+		{ "Jacket", Vector3.new(0, 2.02, 0), Color3.fromRGB(18, 140, 150), Enum.Material.SmoothPlastic },
+		{ "Trousers", Vector3.new(0, 0.845, 0), Color3.fromRGB(22, 34, 70), Enum.Material.SmoothPlastic },
+		{ "Stripes", Vector3.new(0, 2.0995, -0.0622), Color3.fromRGB(246, 246, 246), Enum.Material.SmoothPlastic },
+		{ "Zip", Vector3.new(0, 2.3569, -1.7871), Color3.fromRGB(200, 204, 212), Enum.Material.Metal },
+		{ "Shoes", Vector3.new(0, 0.23, 0), Color3.fromRGB(246, 246, 246), Enum.Material.SmoothPlastic },
+	},
+}
+OUTFITS.Hoodie = {
+	cuff = Color3.fromRGB(122, 84, 196),
+	parts = {
+		{ "Hoodie", Vector3.new(0, 2.54, 0.1475), Color3.fromRGB(150, 108, 220), Enum.Material.Fabric },
+		{ "Rib", Vector3.new(0, 2.41, 0), Color3.fromRGB(122, 84, 196), Enum.Material.Fabric },
+		{ "Lining", Vector3.new(0, 3.5, 1.9), Color3.fromRGB(60, 40, 96), Enum.Material.Fabric },
+		{ "Strings", Vector3.new(0, 3.0282, -1.7152), Color3.fromRGB(246, 246, 246), Enum.Material.SmoothPlastic },
+		{ "Jeans", Vector3.new(0, 0.825, 0), Color3.fromRGB(52, 84, 150), Enum.Material.Fabric },
+		{ "Shoes", Vector3.new(0, 0.23, 0), Color3.fromRGB(240, 240, 244), Enum.Material.SmoothPlastic },
+	},
+}
+OUTFITS.Flannel = {
+	cuff = Color3.fromRGB(28, 24, 28),
+	parts = {
+		{ "Flannel", Vector3.new(0, 2.56, 0), Color3.fromRGB(28, 24, 28), Enum.Material.Fabric },
+		{ "Check", Vector3.new(0, 2.55, 0), Color3.fromRGB(196, 30, 40), Enum.Material.Fabric },
+		{ "Buttons", Vector3.new(0, 2.375, -1.8883), Color3.fromRGB(236, 228, 210), Enum.Material.SmoothPlastic },
+		{ "Jeans", Vector3.new(0, 0.905, 0), Color3.fromRGB(46, 74, 132), Enum.Material.Fabric },
+		{ "Belt", Vector3.new(0, 0.91, 0), Color3.fromRGB(110, 70, 38), Enum.Material.SmoothPlastic },
+		{ "Buckle", Vector3.new(0, 1.32, -2.03), Color3.fromRGB(206, 210, 216), Enum.Material.Metal },
+		{ "Boots", Vector3.new(0, 0.28, 0), Color3.fromRGB(150, 98, 52), Enum.Material.SmoothPlastic },
+	},
+}
+OUTFITS.Referee = {
+	cuff = Color3.fromRGB(24, 24, 28),
+	parts = {
+		{ "Black", Vector3.new(0, 1.89, 0), Color3.fromRGB(24, 24, 28), Enum.Material.SmoothPlastic },
+		{ "Stripes", Vector3.new(0, 2.3099, 0), Color3.fromRGB(246, 246, 246), Enum.Material.SmoothPlastic },
+		{ "Lanyard", Vector3.new(0, 3.0577, -0.2), Color3.fromRGB(255, 120, 20), Enum.Material.Fabric },
+		{ "Whistle", Vector3.new(0.6836, 2.55, -1.9177), Color3.fromRGB(206, 210, 218), Enum.Material.Metal },
+	},
+}
+OUTFITS.Astronaut = {
+	cuff = Color3.fromRGB(240, 240, 238),
+	parts = {
+		{ "Suit", Vector3.new(0, 2.115, 0), Color3.fromRGB(240, 240, 238), Enum.Material.SmoothPlastic },
+		{ "Rings", Vector3.new(0, 2.0918, -0.0184), Color3.fromRGB(150, 156, 168), Enum.Material.Metal },
+		{ "Panel", Vector3.new(0, 2.55, -1.8916), Color3.fromRGB(70, 76, 90), Enum.Material.SmoothPlastic },
+		{ "BtnRed", Vector3.new(-0.4759, 2.62, -2.1283), Color3.fromRGB(255, 50, 50), Enum.Material.Neon },
+		{ "BtnGreen", Vector3.new(0, 2.62, -2.1809), Color3.fromRGB(60, 240, 110), Enum.Material.Neon },
+		{ "BtnBlue", Vector3.new(0.4759, 2.62, -2.1283), Color3.fromRGB(40, 170, 255), Enum.Material.Neon },
+		{ "Patch", Vector3.new(-1.0669, 3, -1.4945), Color3.fromRGB(30, 70, 180), Enum.Material.SmoothPlastic },
+		{ "Star", Vector3.new(-1.0989, 3.0181, -1.5393), Color3.fromRGB(255, 255, 255), Enum.Material.SmoothPlastic },
+		{ "Hose", Vector3.new(1.4548, 2.4995, -0.49), Color3.fromRGB(110, 116, 128), Enum.Material.SmoothPlastic },
+		{ "Boots", Vector3.new(0, 0.3, 0), Color3.fromRGB(120, 126, 138), Enum.Material.SmoothPlastic },
+	},
+}
+OUTFITS.Pirate = {
+	cuff = Color3.fromRGB(240, 186, 52),
+	parts = {
+		{ "Coat", Vector3.new(0, 2.26, 0.0572), Color3.fromRGB(156, 22, 30), Enum.Material.Fabric },
+		{ "Shirt", Vector3.new(0, 2.2, -1.632), Color3.fromRGB(246, 242, 230), Enum.Material.SmoothPlastic },
+		{ "Gold", Vector3.new(0, 2.1143, -0.0003), Color3.fromRGB(240, 186, 52), Enum.Material.Metal },
+		{ "Belt", Vector3.new(0, 1.6, -0.0525), Color3.fromRGB(28, 22, 22), Enum.Material.SmoothPlastic },
+		{ "Boots", Vector3.new(0, 0.39, 0), Color3.fromRGB(26, 22, 24), Enum.Material.SmoothPlastic },
+		{ "Cuffs", Vector3.new(0, 0.74, 0), Color3.fromRGB(120, 78, 44), Enum.Material.SmoothPlastic },
+	},
+}
+OUTFITS.Knight = {
+	cuff = Color3.fromRGB(120, 126, 138),
+	parts = {
+		{ "Armor", Vector3.new(0, 1.89, 0), Color3.fromRGB(196, 200, 210), Enum.Material.Metal },
+		{ "Trim", Vector3.new(0, 2.08, 0), Color3.fromRGB(120, 126, 138), Enum.Material.Metal },
+		{ "Tabard", Vector3.new(0, 2, 0), Color3.fromRGB(30, 70, 190), Enum.Material.Fabric },
+		{ "Gold", Vector3.new(0, 2, -0.0121), Color3.fromRGB(240, 190, 50), Enum.Material.Metal },
+		{ "Mail", Vector3.new(0, 0.825, 0), Color3.fromRGB(96, 100, 112), Enum.Material.Metal },
+		{ "Belt", Vector3.new(0, 1.33, 0), Color3.fromRGB(96, 58, 32), Enum.Material.SmoothPlastic },
+	},
+}
+OUTFITS.Ninja = {
+	cuff = Color3.fromRGB(24, 28, 48),
+	parts = {
+		{ "Gi", Vector3.new(0, 2.115, 0), Color3.fromRGB(24, 28, 48), Enum.Material.Fabric },
+		{ "Lapel", Vector3.new(0, 2.6734, -0.1923), Color3.fromRGB(62, 68, 96), Enum.Material.Fabric },
+		{ "Obi", Vector3.new(0.0255, 1.3646, 0), Color3.fromRGB(204, 26, 36), Enum.Material.Fabric },
+		{ "Wraps", Vector3.new(0, 0.88, 0), Color3.fromRGB(200, 200, 196), Enum.Material.Fabric },
+		{ "Shuriken", Vector3.new(-1.1867, 1.68, -1.6622), Color3.fromRGB(190, 196, 206), Enum.Material.Metal },
+		{ "Tabi", Vector3.new(0, 0.23, 0), Color3.fromRGB(16, 16, 20), Enum.Material.SmoothPlastic },
+	},
+}
+OUTFITS.Molten = {
+	cuff = Color3.fromRGB(46, 34, 34),
+	fx = "embers",
+	parts = {
+		{ "Rock", Vector3.new(-0.0071, 1.9, -0.0203), Color3.fromRGB(46, 34, 34), Enum.Material.Basalt },
+		{ "Lava", Vector3.new(0.0001, 2.1331, -0.0109), Color3.fromRGB(255, 110, 20), Enum.Material.Neon },
+		{ "Glow", Vector3.new(0, 1.4967, 0), Color3.fromRGB(255, 170, 40), Enum.Material.Neon },
+	},
+}
+OUTFITS.Disco = {
+	cuff = Color3.fromRGB(246, 196, 60),
+	fx = "disco",
+	parts = {
+		{ "Suit", Vector3.new(0, 2.15, 0), Color3.fromRGB(248, 248, 252), Enum.Material.SmoothPlastic },
+		{ "Gold", Vector3.new(0, 1.86, 0), Color3.fromRGB(246, 196, 60), Enum.Material.Metal },
+		{ "TileA", Vector3.new(-0.0147, 2.24, -0.0204), Color3.fromRGB(255, 40, 180), Enum.Material.Neon },
+		{ "TileB", Vector3.new(-0.0204, 2.24, 0.0147), Color3.fromRGB(0, 230, 255), Enum.Material.Neon },
+		{ "TileC", Vector3.new(0.0147, 2.24, 0.0204), Color3.fromRGB(255, 220, 40), Enum.Material.Neon },
+		{ "TileD", Vector3.new(0.0204, 2.24, -0.0147), Color3.fromRGB(150, 60, 255), Enum.Material.Neon },
+	},
+}
+
 local function outfitTemplates(style: string): Instance?
 	local folder = game:GetService("ReplicatedStorage"):FindFirstChild("OutfitMeshes")
 	local outfit = OUTFITS[style]
@@ -546,6 +874,51 @@ local function outfitFx(model: Model, fx: string?): (Part?, CFrame?)
 		e.Color = ColorSequence.new(NOVA_CYAN, NOVA_MAG)
 		e.Parent = p
 		return p, CFrame.new(0, 0.1, 0)
+	elseif fx == "embers" then
+		-- Build 47 (Molten Core): embers drifting up off the rock body and the molten pool.
+		local p = part(model, "Embers", Vector3.new(3.6, 3.2, 3.6), WHITE)
+		p.Transparency = 1
+		p.CastShadow = false
+		local e = Instance.new("ParticleEmitter")
+		e.Shape = Enum.ParticleEmitterShape.Box
+		e.ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface
+		e.EmissionDirection = Enum.NormalId.Top
+		e.Rate = 14
+		e.Lifetime = NumberRange.new(0.8, 1.6)
+		e.Speed = NumberRange.new(0.8, 1.8)
+		e.Acceleration = Vector3.new(0, 1.5, 0)
+		e.Drag = 0.8
+		e.SpreadAngle = Vector2.new(25, 25)
+		e.LightEmission = 1
+		e.LightInfluence = 0
+		e.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.13), NumberSequenceKeypoint.new(1, 0) })
+		e.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 0.5) })
+		e.Color = ColorSequence.new(Color3.fromRGB(255, 214, 70), Color3.fromRGB(255, 70, 10))
+		e.Parent = p
+		return p, CFrame.new(0, 1.9, 0)
+	elseif fx == "disco" then
+		-- Build 47 (Disco Fever): white and coloured sparkles twinkling on the tiles.
+		local p = part(model, "DiscoSparkle", Vector3.new(3.9, 2.0, 3.9), WHITE)
+		p.Transparency = 1
+		p.CastShadow = false
+		local e = Instance.new("ParticleEmitter")
+		e.Shape = Enum.ParticleEmitterShape.Box
+		e.ShapeStyle = Enum.ParticleEmitterShapeStyle.Surface
+		e.Rate = 18
+		e.Lifetime = NumberRange.new(0.3, 0.6)
+		e.Speed = NumberRange.new(0)
+		e.LockedToPart = true
+		e.LightEmission = 1
+		e.LightInfluence = 0
+		e.Rotation = NumberRange.new(0, 90)
+		e.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.4, 0.3), NumberSequenceKeypoint.new(1, 0) })
+		e.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
+			ColorSequenceKeypoint.new(0.5, Color3.fromRGB(255, 160, 230)),
+			ColorSequenceKeypoint.new(1, Color3.fromRGB(150, 240, 255)),
+		})
+		e.Parent = p
+		return p, CFrame.new(0, 2.25, 0)
 	end
 	return nil, nil
 end
@@ -948,7 +1321,9 @@ function Looks.dressPuck(puck: BasePart, style: string?, plain: Color3)
 		local a = Instance.new("Attachment")
 		a.Name = "PuckStyle"
 		a.Parent = puck
-		emitter(a, props)
+		-- Build 46: the sparkles ride with the puck instead of streaming out behind it, so a
+		-- flying puck leaves no trail (the user: no trail behind any puck).
+		emitter(a, props).LockedToPart = true
 	end
 	if style == "Snowflake" then
 		puck.Color = Color3.fromRGB(236, 246, 255)
@@ -1288,6 +1663,20 @@ local HEADWEAR: { [string]: { [string]: { any } } } = {
 		PlanetRing = { Vector3.new(0, 1.7588, -2.2452), "accent", Enum.Material.Neon },
 		Moon = { Vector3.new(0, -0.0588, 2.3052), Color3.fromRGB(235, 240, 255), Enum.Material.Neon },
 	},
+	-- Build 45 (assets/headwear/headwear8.py, out_b45): 360 waves (two halves, each under the
+	-- 20,000-triangle mesh limit) and the red silk durag.
+	Waves = {
+		WavesL = { Vector3.new(-0.8855, 0.4145, 0.1178), "hair", Enum.Material.SmoothPlastic },
+		WavesR = { Vector3.new(0.886, 0.4145, 0.1178), "hair", Enum.Material.SmoothPlastic },
+	},
+	Durag = {
+		Silk = { Vector3.new(-0.0042, 0.4746, 0.0575), "main", Enum.Material.SmoothPlastic },
+		Band = { Vector3.new(-0.0053, 0.0432, -0.0147), "main", Enum.Material.SmoothPlastic },
+		Seam = { Vector3.new(0, 0.6705, 0.0962), "accent", Enum.Material.SmoothPlastic },
+		Knot = { Vector3.new(-0.002, -0.8004, 1.7311), "main", Enum.Material.SmoothPlastic },
+		Tails = { Vector3.new(0.0083, -1.6813, 2.0289), "main", Enum.Material.SmoothPlastic },
+		Flap = { Vector3.new(-0.0232, -1.1461, 1.4778), "main", Enum.Material.SmoothPlastic },
+	},
 	-- HEADWEAR_END
 }
 -- Which headwear style each hat style wears, the hair style regions, and each face extra's regions.
@@ -1298,9 +1687,10 @@ local HAT_HEADWEAR = {
 	santahat = "SantaHat", snowmanhead = "SnowmanHead",
 	novavisor = "NovaVisor",
 	halo = "Halo", orbit = "OrbitCrown", -- Build 41
+	durag = "Durag", -- Build 45
 }
 -- Hats worn with the hair style showing (they sit round the head over the hair).
-local HAIR_SHOWS = { crown = true, halo = true, orbit = true }
+local HAIR_SHOWS = { crown = true, halo = true, orbit = true, stormcloud = true, ufo = true }
 -- Build 41: face items that are whole modelled styles of their own (HEADWEAR[style]).
 local FACE_MESH = { ScanVisor = true, HoloSpecs = true, LavaGoggles = true }
 local HAIR_HEADWEAR = {
@@ -1309,7 +1699,7 @@ local HAIR_HEADWEAR = {
 	curly = "Curls", ponytail = "Ponytail",
 }
 -- Styles that replace the hair cap bare-headed (their own region covers the head).
-local HAIR_NO_CAP = { mohawk = true, bob = true }
+local HAIR_NO_CAP = { mohawk = true, bob = true, waves = true }
 -- Styles that also wear the fringe bare-headed.
 local HAIR_FRINGE = { short = true, long = true, pigtails = true, ponytail = true }
 local FACE_HEADWEAR = {
@@ -1376,6 +1766,14 @@ local function faceAt(x: number, y: number, inset: number?): CFrame
 end
 
 -- scale shrinks the body (1 = full size, used in the locker; matches use Looks.PLAY_SCALE).
+-- Build 45: whether this outfit (an item id) covers the head, so no hat, hair or face shows (the
+-- shop try-on takes it off to show a head item).
+function Looks.hidesHead(outfitId: string?): boolean
+	local item = outfitId and Catalog.ById[outfitId]
+	local outfit = item and item.style and OUTFITS[item.style]
+	return outfit ~= nil and outfit.hood == true
+end
+
 function Looks.build(parent: Instance?, rawLook: any, team: number, scale: number?): Rig
 	local look = Catalog.sanitizeLook(rawLook)
 	local kit = Looks.kit(team)
@@ -1391,7 +1789,7 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 		table.insert(offsets, offset)
 	end
 	-- Build 40: animated pieces, gathered as they're made and handed to Looks.animate.
-	local spinOf: { [BasePart]: { axis: Vector3?, rate: number?, bob: number? } } = {}
+	local spinOf: { [BasePart]: Moves } = {}
 	local pulses: { { part: BasePart, a: Color3, b: Color3, rate: number, phase: number } } = {}
 	local function notePulse(style: string?, region: string, p: BasePart, main: Color3?, accent: Color3?)
 		local row = style and PULSE[style] and PULSE[style][region]
@@ -1519,6 +1917,9 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 		for _, fx in backFx(model, backStyle, back.fx) do
 			add(fx.part, fx.at + shift)
 		end
+		if backStyle == "MiniScoreboard" then
+			Looks.liveScoreboard(model, add, shift)
+		end
 	end
 
 	-- Head: one smooth round ellipsoid with a simple painted-on face.
@@ -1601,7 +2002,15 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 	end
 
 	-- Hair: a round cap over the top and back of the head, its hairline above the eyes.
-	local hair = if hooded then "bald" else look.hair
+	-- Build 43: a hair item may draw another style's shape (its style) in its own colours, and
+	-- move (ITEM_FX, keyed by the item's id).
+	local hair = if hooded then "bald" else Catalog.styleOf(look.hair)
+	local hairItem = Catalog.ById[look.hair]
+	local hairFx = if hooded then nil else look.hair
+	if hairItem and hairItem.color then
+		hairColor = hairItem.color
+	end
+	local hairAccent = (hairItem and hairItem.accent) or hairColor
 	local hatOn = not hooded and look.hat ~= "nohat"
 	-- Under the modelled helmet the cap is tucked lower and smaller, so it shows below the rim
 	-- but never pokes through the vents.
@@ -1615,7 +2024,7 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 		return p
 	end
 	-- One headwear region (HEADWEAR), placed on the head in its tint.
-	local function headwear(style: string, region: string, main: Color3, accent: Color3): MeshPart?
+	local function headwear(style: string, region: string, main: Color3, accent: Color3, fxKey: string?): MeshPart?
 		local row = HEADWEAR[style] and HEADWEAR[style][region]
 		local folder = headTemplates(style)
 		local template = folder and folder:FindFirstChild(region)
@@ -1631,6 +2040,10 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 		p.Material = row[3]
 		p.Transparency = row[4] or 0
 		p.CastShadow = (row[4] or 0) == 0
+		if style == "Durag" then
+			-- Build 45: silk sheen.
+			p.Reflectance = 0.16
+		end
 		p.Parent = model
 		add(p, CFrame.new(headAt + row[1]))
 		notePulse(style, region, p, main, accent)
@@ -1667,6 +2080,41 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 			glints.Color = ColorSequence.new(accent:Lerp(Color3.new(1, 1, 1), 0.5))
 			glints.Parent = p
 		end
+		-- Build 43: a legendary shop item's own animation (ITEM_FX).
+		local fx = fxKey and ITEM_FX[fxKey] and ITEM_FX[fxKey][region]
+		if fx then
+			if fx.material then
+				p.Material = fx.material
+			end
+			if fx.pulse then
+				local r = fx.pulse
+				table.insert(pulses, { part = p, a = pulseTint(r[1], main, accent), b = pulseTint(r[2], main, accent), rate = r[3], phase = r[4] or 0 })
+			end
+			local m = fx.moves
+			if m then
+				spinOf[p] = m
+				if m.pivot then
+					pivotOf[p] = m.pivot - row[1]
+				end
+			end
+			if fx.sparkle then
+				sparkle(p, pulseTint(fx.sparkle, main, accent))
+			end
+			if fx.embers then
+				embersOn(p, pulseTint(fx.embers, main, accent))
+			end
+			if fx.glint then
+				-- A thin white shine just in front of the lens, swept side to side round the head.
+				local front = row[1].Z - p.Size.Z / 2 - 0.03
+				local shine = part(model, "Glint", Vector3.new(0.14, math.max(0.3, p.Size.Y * 0.8), 0.04), Color3.fromRGB(255, 255, 255), nil, Enum.Material.Neon)
+				shine.Transparency = 0.35
+				shine.CastShadow = false
+				local at = Vector3.new(0, row[1].Y, front)
+				add(shine, CFrame.new(headAt + at) * CFrame.Angles(0, 0, 0.35))
+				spinOf[shine] = { axis = Vector3.yAxis, rate = 1.6, swing = 0.5 }
+				pivotOf[shine] = Vector3.new(0, 0, 0) - at
+			end
+		end
 		return p
 	end
 	-- The headwear meshes when they're in the place, then the older cosmetics (GearMeshes), else
@@ -1679,18 +2127,27 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 		-- only bare-headed; the mohawk replaces the cap, its sides shaved).
 		local styleOn = not hatOn or (HAIR_SHOWS[hatStyle] and hair ~= "afro")
 		if hair ~= "bald" then
-			if hatOn and not HAIR_SHOWS[hatStyle] then
+			if hatOn and hatStyle == "durag" then
+				-- Build 45: the durag covers all the hair (a tucked cap would poke through the silk).
+			elseif hatOn and not HAIR_SHOWS[hatStyle] then
 				headwear("Hair", "Tucked", hairColor, hairColor)
 			else
-				if not (HAIR_NO_CAP[hair] and styleOn) then
-					headwear("Hair", "Cap", hairColor, hairColor)
+				if not (HAIR_NO_CAP[hair] and styleOn) and not (hairFx == "starpuff" and styleOn) then
+					headwear("Hair", "Cap", hairColor, hairAccent, hairFx)
 				end
 				if not hatOn and HAIR_FRINGE[hair] then
-					headwear("Hair", "Fringe", hairColor, hairColor)
+					headwear("Hair", "Fringe", hairColor, hairAccent, hairFx)
 				end
 				local region = HAIR_HEADWEAR[hair]
-				if region and styleOn then
-					headwear("Hair", region, hairColor, hairColor)
+				if hair == "waves" and styleOn and headTemplates("Waves") then
+					-- Build 45: 360 waves, two halves.
+					headwear("Waves", "WavesL", hairColor, hairAccent, hairFx)
+					headwear("Waves", "WavesR", hairColor, hairAccent, hairFx)
+				elseif hairFx == "starpuff" and styleOn then
+					-- Build 44: the Galaxy Puff is its own big galaxy afro, not the tinted puff mesh.
+					Looks.galaxyAfro(model, add, spinOf, pulses, hairColor, hairAccent)
+				elseif region and styleOn then
+					headwear("Hair", region, hairColor, hairAccent, hairFx)
 				end
 			end
 		end
@@ -1747,7 +2204,7 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 	if newHat then
 		-- Each region of the modelled hat in the item's colours (the helmet in the team's).
 		for region in HEADWEAR[hatHeadwear] do
-			headwear(hatHeadwear, region, hc, ha)
+			headwear(hatHeadwear, region, hc, ha, hat)
 		end
 	elseif helmetShell then
 		-- Modelled hockey helmet: a ribbed, vented shell with a brow band and flared back, dark
@@ -1841,6 +2298,82 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 			add(part(model, "Point", Vector3.new(0.5, 0.5, 0.5), hc, "ball"), CFrame.new(math.cos(a) * 1.2, HY + 2.35, math.sin(a) * 1.2 + 0.1))
 		end
 		add(part(model, "Gem", Vector3.new(0.5, 0.5, 0.25), ha, "egg"), CFrame.new(0, HY + 1.75, -1.3))
+	elseif hat == "stormcloud" or hat == "ufo" then
+		-- Build 43: hats that hover over the head (the hair shows under them, HAIR_SHOWS). Every
+		-- piece floats; `moves.pivot` (head-centre relative) is what it turns about.
+		local function piece(p: BasePart, rel: Vector3, rot: CFrame?, moves: Moves): BasePart
+			p.CastShadow = false
+			add(p, CFrame.new(headAt + rel) * (rot or CFrame.identity))
+			spinOf[p] = moves
+			if moves.pivot then
+				pivotOf[p] = moves.pivot - rel
+			end
+			return p
+		end
+		if hat == "stormcloud" then
+			-- A little storm cloud: soft puffs, a lightning bolt that flickers, and rain.
+			local float: Moves = { bob = 1 }
+			local top = hc:Lerp(Color3.new(1, 1, 1), 0.3)
+			local c = Vector3.new(0, 3.2, 0.1)
+			local puffs = {
+				{ Vector3.zero, 2.3, hc },
+				{ Vector3.new(-1.15, -0.2, 0.05), 1.75, hc },
+				{ Vector3.new(1.15, -0.15, -0.05), 1.85, hc },
+				{ Vector3.new(0.45, 0.5, 0.25), 1.6, top },
+				{ Vector3.new(-0.5, 0.42, -0.3), 1.5, top },
+				{ Vector3.new(0.1, -0.25, 0.85), 1.55, hc },
+				{ Vector3.new(-0.1, -0.2, -0.8), 1.5, hc },
+			}
+			local core: BasePart? = nil
+			for i, row in puffs do
+				local d = row[2] :: number
+				local p = piece(part(model, "Cloud", Vector3.new(d, d * 0.82, d), row[3] :: Color3, "egg"), c + (row[1] :: Vector3), nil, float)
+				if i == 1 then
+					core = p
+				end
+			end
+			-- The bolt: three neon strokes in a zigzag under the front of the cloud, to one side.
+			local zig = { { Vector3.new(0.98, 2.12, -0.55), 0.55 }, { Vector3.new(0.84, 1.84, -0.57), -0.6 }, { Vector3.new(0.98, 1.56, -0.59), 0.55 } }
+			for i, z in zig do
+				local bolt = piece(part(model, "Bolt", Vector3.new(0.16, 0.36, 0.12), ha, nil, Enum.Material.Neon), z[1] :: Vector3, CFrame.Angles(0, 0, z[2] :: number), float)
+				table.insert(pulses, { part = bolt, a = ha:Lerp(Color3.new(1, 1, 1), 0.5), b = hc:Lerp(Color3.new(0, 0, 0), 0.3), rate = 9, phase = i * 0.4 })
+			end
+			if core then
+				local rain = Instance.new("ParticleEmitter")
+				rain.Name = "Rain"
+				rain.Rate = 14
+				rain.Lifetime = NumberRange.new(0.28, 0.38)
+				rain.Speed = NumberRange.new(4.5, 5.5)
+				rain.SpreadAngle = Vector2.new(12, 12)
+				rain.EmissionDirection = Enum.NormalId.Bottom
+				rain.LightEmission = 0.3
+				rain.Size = NumberSequence.new(0.07)
+				rain.Color = ColorSequence.new(Color3.fromRGB(150, 205, 255))
+				rain.Parent = core
+			end
+		else
+			-- A flying saucer: it spins and floats, its rim lights chase round, a little alien sits
+			-- in the glass dome, and a soft beam shines down onto the head.
+			local c = Vector3.new(0, 2.85, 0.1)
+			local turn: Moves = { axis = Vector3.yAxis, rate = 1.4, bob = 1, pivot = c }
+			local hull = hc:Lerp(Color3.new(0, 0, 0), 0.3)
+			piece(part(model, "Saucer", Vector3.new(0.34, 3.9, 3.9), hc, "cyl", Enum.Material.Metal), c, UPRIGHT, turn)
+			piece(part(model, "Hull", Vector3.new(2.6, 0.8, 2.6), hull, "egg", Enum.Material.Metal), c + Vector3.new(0, -0.22, 0), nil, turn)
+			piece(part(model, "Alien", Vector3.new(0.6, 0.72, 0.6), Color3.fromRGB(120, 230, 110), "egg"), c + Vector3.new(0, 0.5, 0), nil, turn)
+			for _, x in { -0.13, 0.13 } do
+				piece(part(model, "AlienEye", Vector3.new(0.16, 0.24, 0.08), INK, "egg"), c + Vector3.new(x, 0.58, -0.27), nil, turn)
+			end
+			local dome = piece(part(model, "Dome", Vector3.new(1.7, 1.3, 1.7), ha:Lerp(Color3.new(1, 1, 1), 0.55), "egg", Enum.Material.Glass), c + Vector3.new(0, 0.4, 0), nil, turn)
+			dome.Transparency = 0.45
+			for i = 0, 7 do
+				local a = i / 8 * math.pi * 2
+				local light = piece(part(model, "Light", Vector3.new(0.3, 0.3, 0.3), ha, "ball", Enum.Material.Neon), c + Vector3.new(math.cos(a) * 1.5, -0.2, math.sin(a) * 1.5), nil, turn)
+				table.insert(pulses, { part = light, a = ha:Lerp(Color3.new(1, 1, 1), 0.6), b = ha:Lerp(Color3.new(0, 0, 0), 0.6), rate = 6, phase = -a * 2 })
+			end
+			local beam = piece(part(model, "Beam", Vector3.new(0.55, 1.4, 1.4), ha, "cyl", Enum.Material.Neon), c + Vector3.new(0, -0.88, 0), UPRIGHT, { bob = 1 })
+			beam.Transparency = 0.75
+			table.insert(pulses, { part = beam, a = ha, b = ha:Lerp(Color3.new(1, 1, 1), 0.5), rate = 3, phase = 0 })
+		end
 	end
 
 	-- Face extras, laid on the curved face like the eyes.
@@ -1861,7 +2394,8 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 		local frost = look.face == "s1_frostgoggles"
 		-- (Build 41: the Lava Goggles are a modelled style of their own now, FACE_MESH.)
 		for _, region in faceRegions do
-			local p = headwear("Face", region, if frost then Color3.fromRGB(248, 250, 255) else fc, fc)
+			-- (Build 43: the frost goggles keep their still, painted lens: no ITEM_FX.)
+			local p = headwear("Face", region, if frost then Color3.fromRGB(248, 250, 255) else fc, fc, if frost then nil else face)
 			if frost and p and region == "GogglesLens" then
 				p.Color = Color3.fromRGB(70, 150, 235)
 				p.Material = Enum.Material.SmoothPlastic
@@ -1872,6 +2406,45 @@ function Looks.build(parent: Instance?, rawLook: any, team: number, scale: numbe
 				glaze.Parent = p
 			end
 		end
+	elseif face == "PixelShades" then
+		-- Build 43: blocky pixel-art shades. A bar of square pixels across the brow (a wave of
+		-- colour runs along it), stepped dark lenses, and a shine pixel in each lens that flashes.
+		local fa = (fitem and fitem.accent) or Color3.fromRGB(255, 60, 200)
+		-- Build 45: finer pixels (0.2 studs, was 0.3) over the same area, for more detail: a full
+		-- brow bar, two stepped lenses with a bridge, a faint checker in the lenses so the pixel grid
+		-- reads, and two shine pixels per lens that flash.
+		local PX = 0.2
+		local function pixel(x: number, y: number, color: Color3, neon: boolean?): Part
+			local p = part(model, "Pixel", Vector3.new(PX + 0.008, PX + 0.008, 0.14), color, nil, if neon then Enum.Material.Neon else Enum.Material.SmoothPlastic)
+			p.CastShadow = false
+			add(p, faceAt(x, y, 0))
+			return p
+		end
+		local checker = fc:Lerp(Color3.new(1, 1, 1), 0.1)
+		local rows = { HY + 0.27, HY + 0.07, HY - 0.13, HY - 0.33 }
+		-- The brow bar: 17 pixels, a wave of colour running along it.
+		for i = -8, 8 do
+			local x = i * PX
+			local p = pixel(x, rows[1], fc)
+			table.insert(pulses, { part = p, a = fc, b = fa, rate = 5, phase = -x * 3 })
+		end
+		-- The lenses: { row, outermost, innermost } either side of the bridge (pixel 0).
+		local SHINE = { ["2:-6"] = true, ["3:-5"] = true, ["2:2"] = true, ["3:3"] = true }
+		for _, span in { { 2, 7, 1 }, { 3, 7, 1 }, { 4, 6, 2 } } do
+			local row, outer, inner = span[1], span[2], span[3]
+			for _, side in { -1, 1 } do
+				for k = inner, outer do
+					local i = k * side
+					local shine = SHINE[`{row}:{i}`] == true
+					local color = if shine then Color3.fromRGB(255, 255, 255) elseif (i + row) % 2 == 0 then checker else fc
+					local p = pixel(i * PX, rows[row], color, shine)
+					if shine then
+						table.insert(pulses, { part = p, a = Color3.fromRGB(255, 255, 255), b = fa, rate = 4, phase = if i < 0 then 0 else math.pi })
+					end
+				end
+			end
+		end
+		pixel(0, rows[2], fc) -- the bridge
 	elseif modelled and face == "shades" then
 		cosmetic("FaceShades", fc)
 	elseif modelled and face == "glasses" then
@@ -2507,6 +3080,27 @@ local function meshStick(style: string): StickBuilder
 						fx.SpreadAngle = Vector2.new(180, 180)
 						fx.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(0.4, 0.13), NumberSequenceKeypoint.new(1, 0) })
 						fx.Color = ColorSequence.new(Color3.fromRGB(255, 247, 209), Color3.fromRGB(255, 200, 70))
+					elseif style == "Thunderbolt" and name == "Bolt" then
+						-- Build 44: electric crackle, quick white-yellow sparks that snap out in every direction.
+						fx = Instance.new("ParticleEmitter")
+						fx.Rate = 12
+						fx.Lifetime = NumberRange.new(0.08, 0.18)
+						fx.Speed = NumberRange.new(3, 7)
+						fx.SpreadAngle = Vector2.new(180, 180)
+						fx.Drag = 6
+						fx.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.12), NumberSequenceKeypoint.new(1, 0) })
+						fx.Color = ColorSequence.new(Color3.fromRGB(255, 255, 235), Color3.fromRGB(255, 219, 31))
+					elseif style == "RockAxe" and name == "Pickups" then
+						-- Build 44: embers rising off the guitar body, as if it was just shredded.
+						fx = Instance.new("ParticleEmitter")
+						fx.Rate = 7
+						fx.Lifetime = NumberRange.new(0.5, 0.9)
+						fx.Speed = NumberRange.new(0.6, 1.4)
+						fx.SpreadAngle = Vector2.new(35, 35)
+						fx.EmissionDirection = Enum.NormalId.Top
+						fx.Acceleration = Vector3.new(0, 3, 0)
+						fx.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.1), NumberSequenceKeypoint.new(1, 0) })
+						fx.Color = ColorSequence.new(Color3.fromRGB(255, 220, 120), Color3.fromRGB(255, 70, 20))
 					end
 					if fx then
 						fx.LightEmission = 1
@@ -2569,6 +3163,9 @@ end
 for style in STICK_MESHES do
 	Looks.STICK_STYLES[style] = meshStick(style)
 end
+-- Build 42: a modelled blade's rows sit in this frame inside the blade frame (the x-ray's
+-- StickOutlines are given in it). Only the Reaper Scythe's is turned; every other is the blade frame.
+Looks.BLADE_ROW_SET = { ReaperScythe = SCYTHE_SET } :: { [string]: CFrame }
 
 export type StickFrames = {
 	gloveA: CFrame,

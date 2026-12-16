@@ -8,7 +8,7 @@ local Config = table.freeze({
 	-- Bumped on every change pushed to Studio; the menu shows it so the live game can be checked
 	-- against Studio (Ctrl+S only saves; File > Publish to Roblox puts it live). Build 37: no longer
 	-- on screen; the server and client print it to the F9 console at start.
-	Build = 41,
+	Build = 64,
 	GameName = "PHYSHOCKEY", -- the brand (Build 28; was PUCK PALS). One word.
 	Tick = 1 / 60,
 	SnapshotRate = 60, -- one snapshot per tick: the freshest state for prediction and drawing
@@ -111,7 +111,17 @@ local Config = table.freeze({
 		MouseTurnPerPixel = 0.0068, -- horizontal mouse movement spins the stick around the body
 		MouseSwingSpeed = 40, -- the stick follows the hand one to one, up to this many radians a second
 		MinRadius = 0.5,
-		MaxAimRadiansPerSecond = 40, -- the stick turns as far as the mouse did, the same tick
+		MaxAimRadiansPerSecond = 40, -- the stick turns as far as the mouse did, the same tick (bots)
+		-- Build 60: a player's stick may turn up to this fast (Settings: mouse sensitivity and controller
+		-- stick speed go to 10). 140 = 2.33 rad a tick, under half a turn, so a tick can never wrap the
+		-- wrong way round (the client's own per-frame guard is 2.4). Bots keep MaxAimRadiansPerSecond.
+		-- Shot power is unchanged: MaxBladeSpeed (100) already caps the blade at 40 rad/s.
+		PlayerMaxAimRadiansPerSecond = 140,
+		-- Build 55: the controller right stick points the stick; it turns toward where the thumb
+		-- points at up to this many radians a second (times Controller stick speed, capped at
+		-- MaxAimRadiansPerSecond). 20 = the mouse at its default sensitivity: a half-turn sweep in
+		-- 0.16 s, the blade middle at about 66 studs/s, like the old 0.3 s spin shot (69).
+		PadAimSpeed = 20,
 		-- Spin meter: turning the stick faster than SpinFreeRate drains it. Empty, the skater is
 		-- spun out: the stick turns sluggishly for SpinLockSeconds, then the meter refills.
 		SpinFreeRate = 7, -- radians a second of stick turn that cost nothing (normal handling)
@@ -164,10 +174,31 @@ local Config = table.freeze({
 		-- leaves the blade as the drawn stick meets the ice, not while it is still raised from the
 		-- wind-up. The shot window after that stays ActiveTime - ShotDelay.
 		ShotDelay = 0.05,
+		-- Build 51: the touch/controller Shoot turns the stick one full turn in this many seconds.
+		-- Build 54: 0.3 s (18 ticks, 20.9 rad/s; the user's tuning, was 0.2), and the turn is all
+		-- it does: the blade moves the puck by contact. The blade's middle (Reach 3.3) then sweeps
+		-- at about 69 studs/s, close to the old fixed launch speed (MinChargedSpeed 72).
+		-- Build 55: 0.25 s (15 ticks, 25 rad/s). Swept in the mobile SHOOT lab (104 poses: puck on
+		-- the blade, loose near the body, mid-dribble): every press from 0.2 to 0.3 s makes contact,
+		-- slower ones start to miss (0.35 s: 100 of 104). 0.25 s puts the weakest shot at 38 studs/s
+		-- (0.3 s: 23, a dribble) and the middle one at 75, like the old launch (MinChargedSpeed 72);
+		-- 0.2 s hits the MaxBladeSpeed cap (100) on most. Which way it turns: Sim.shotSpinDir.
+		SpinShotTime = 0.25,
+		-- Build 63: a player's spin fires only while the blade's face sweeps into the puck at least
+		-- this fast (studs/s, the turn's part alone), and leaves at the blade's speed there, no less
+		-- than SpinShotMinSpeed (a heel contact still makes a shot, not a dribble).
+		SpinShotMinApproach = 5,
+		SpinShotMinSpeed = 45,
 		ActiveTime = 0.14,
 		RecoveryTime = 0.16,
 		QuickShotSpeed = 62,
 		MinChargedSpeed = 72,
+		-- Build 55: a bot centre's face-off draw (its spin with a named line) leaves at this speed, a
+		-- pass a winger can collect. At MinChargedSpeed it ran 55 studs into the boards and the
+		-- other team picked it up (face-off lab, a player reacting in 0.4 s with no dash: the bot
+		-- won the draw 30 of 30, the player then had the puck 47% of the next 6 s and the bots 12%.
+		-- A quick player, 0.15 s with a dash, still beats the bot to the puck: 0 of 30 bot-first).
+		DrawSpeed = 40,
 		MaxChargedSpeed = 140,
 		MaxLiftSpeed = 15,
 		MaxLoftSpeed = 34, -- puck lift: up to this speed (a flick from the red line reaches the net about halfway up)
@@ -196,7 +227,11 @@ local Config = table.freeze({
 		-- Turning the stick into the boards levers the skater off them instead of stopping it.
 		StickLeverShare = 0.15, -- share of the lever speed the skater keeps as push-off speed
 		StickLeverMaxSpeed = 5, -- a gentle push off: the stick can lean on the wall without a jolt
-		StickLeverMaxStep = 1.2, -- most the lever moves the skater in one tick (studs)
+		-- Build 55: 0.5 (was 1.2): most the lever moves the skater in one tick (studs). 1.2 a tick is
+		-- 72 studs/s, faster than a dash: a mouse flick of the stick back into the boards (rink or
+		-- pond) hopped the skater a full stud off the wall in one frame. 0.5 (30 studs/s, under top
+		-- skating speed) spreads the same push over a few ticks; the rest of the turn waits at the wall.
+		StickLeverMaxStep = 0.5,
 		-- Working a puck on the boards: a blade on the ice side of a puck tight to the wall cradles
 		-- it, carrying it along at the blade's own speed and drawing it off the wall as the blade
 		-- moves away, so it can be flicked straight off the boards.
@@ -284,7 +319,7 @@ local Config = table.freeze({
 	-- (GetProductInfo), never from this file. CompensationCoins: paid instead if a box is somehow
 	-- bought with nothing left to win (the prompt is refused then, so it should never happen).
 	Box = table.freeze({
-		ProductId = 0,
+		ProductId = 3737593178, -- Build 43 (99 Robux)
 		CompensationCoins = 2000,
 	}),
 
@@ -294,20 +329,33 @@ local Config = table.freeze({
 	-- Dashboard is what is charged. Keys are saved in receipts: never rename one.
 	CoinPacks = table.freeze({
 		-- Build 37: every pack pays twice the coins (keys unchanged: they are saved in receipts).
-		table.freeze({ key = "c2000", coins = 4000, robux = 99, productId = 0 }),
-		table.freeze({ key = "c5000", coins = 10000, robux = 199, productId = 0 }),
-		table.freeze({ key = "c10000", coins = 20000, robux = 399, productId = 0 }),
-		table.freeze({ key = "c15000", coins = 30000, robux = 499, productId = 0 }),
-		table.freeze({ key = "c50000", coins = 100000, robux = 999, productId = 0 }),
+		-- Build 43: product ids created with Open Cloud.
+		table.freeze({ key = "c2000", coins = 4000, robux = 99, productId = 3737593222 }),
+		table.freeze({ key = "c5000", coins = 10000, robux = 199, productId = 3737593236 }),
+		table.freeze({ key = "c10000", coins = 20000, robux = 399, productId = 3737593251 }),
+		-- Build 45: the 499 pack pays 50,000 coins (was 30,000; the user's choice).
+		table.freeze({ key = "c15000", coins = 50000, robux = 499, productId = 3737593267 }),
+		table.freeze({ key = "c50000", coins = 100000, robux = 999, productId = 3737593282 }),
+	}),
+
+	-- Build 64: the Starter Pack, a one-time developer product (99 Robux) at the top of the shop's
+	-- COINS section. Worth 500 Robux at the game's own prices: Coins is the 199 pack's amount, and
+	-- the four items' Robux prices (Catalog.robuxPrice) add up to 301. One per player, ever
+	-- (PlayerData.canBuyStarter, checked before the prompt opens). An item the player already owns
+	-- pays its coin price instead.
+	StarterPack = table.freeze({
+		ProductId = 3744766276,
+		Coins = 10000,
+		Items = table.freeze({ "knightarmor", "thunderbolt", "crown", "miniscoreboard" }),
 	}),
 
 	-- Build 36: every shop item also shows a Robux price, worked out from its coin price at this
 	-- rate (Build 37: 40 coins per Robux, was 20; the smallest coin pack's rate, so buying coins is
 	-- never worse) and
-	-- rounded up to a whole Robux. Buying with Robux isn't live yet: RobuxBuying stays false (the
-	-- button shows SOON) until the per-price developer products exist.
+	-- rounded up to a whole Robux (Build 43: up to the next 5, Catalog.robuxPrice). Build 43: live;
+	-- every shop item has its own developer product (Shared/Products).
 	CoinsPerRobux = 40,
-	RobuxBuying = false,
+	RobuxBuying = true,
 
 	-- Build 36: accounts that own every item (for testing looks in game). Saved like a normal
 	-- unlock, so they keep them. The game owner only.
@@ -317,6 +365,12 @@ local Config = table.freeze({
 		TeamSize = 3,
 		LengthSeconds = 300,
 		CountdownSeconds = 3,
+		-- Build 58: a match that opens for its first player waits this long for others to join
+		-- before the face-off (empty seats are bots, as always). The next match after one finishes
+		-- keeps the short CountdownSeconds.
+		QueueSeconds = 10,
+		-- Build 58: ranked matches a server runs at once (plus the one pond 3v3 arena): 5 x 6 seats.
+		MaxRankedArenas = 5,
 		FaceoffSeconds = 3, -- the 3-2-1 count with the puck hanging over the dot
 		-- After a goal: 3.2 s of celebration (Build 39: was 2.2) (lights down, spotlight on the scorer), then the TV
 		-- replay (wipe in, about 4 s of slow motion, wipe out; any key skips it), then the face-off.
@@ -330,6 +384,13 @@ local Config = table.freeze({
 		FinalSeconds = 9,
 		FinalMaxSeconds = 90,
 		CleanupSeconds = 1,
+		-- Build 53: joining a match under way (Shared/LateJoin). Regulation seconds left on the
+		-- server's clock: under LateJoinCutoffSeconds nobody new joins (exactly 30 is in); admitted
+		-- with under LateJoinProtectSeconds, a loss doesn't count (exactly 150 is a normal result).
+		-- A join within LateJoinGraceSeconds of the opening face-off counts as the whole match.
+		LateJoinCutoffSeconds = 30,
+		LateJoinProtectSeconds = 150,
+		LateJoinGraceSeconds = 15,
 	}),
 
 	Teams = table.freeze({
@@ -379,6 +440,26 @@ local Config = table.freeze({
 		-- the far side of the puck and a quick pass back to a winger (BotBrain thinkDraw). The
 		-- reaction and ease above now apply only against a player's centre.
 		FaceoffDrawWindow = 2.0,
+		-- Build 51: the bot taking the draw charges the dropped puck at this share of top speed
+		-- (no dash), so a quick player centre can still win it.
+		-- Build 55: 1 (was 0.85; measured, the bot then never won a draw against a scripted player,
+		-- 0 of 100), plus one dash on the drop (BotBrain thinkFaceoffCharge).
+		FaceoffChargePace = 1,
+		-- Build 51: once the dropped puck is down, the charging bot waits a random reaction in this
+		-- range (seconds) before its spin against a player's centre (a quick player wins the draw),
+		-- and up to the first number against a bot (so update order doesn't settle a tie).
+		-- Build 55: { 0.02, 0.1 } (was { 0.1, 0.3 }): a sharp centre, still random, so a quick player
+		-- can beat it to the puck and a slow one usually can't.
+		FaceoffSpinReact = table.freeze({ 0.02, 0.1 }),
+		-- Build 56 review: with the centres 3.5 from the dot the draw is decided at the landing, and
+		-- a player sees the drop late and their swipe reaches the server late (a round trip plus the
+		-- interpolation delay). Against a player's centre the bot adds that much to its reaction, so
+		-- it reacts as sharply as before in the player's own time. Capped (seconds), so a lagging
+		-- connection can't buy a slow bot.
+		FaceoffLagCap = 0.25,
+		-- Build 55: after the drop, the bot centre that lost the draw keeps on the player who won it
+		-- (chases the puck and pokes) for this long instead of falling back to its passive gap.
+		FaceoffPressSeconds = 5,
 		-- Build 39: the goalie seat dashes back to its net while further out than this (past anywhere
 		-- it goes to meet a shooter: GoalieChargeOut, and a skater chase starts at GoalieChaseFromNet).
 		GoalieDashFrom = 28,
@@ -411,6 +492,15 @@ local Config = table.freeze({
 		GoalieLaneWidth = 6,
 		GoalieComeOut = 0.45, -- steps out this share of the shooter's distance (GoalieArc..ChargeOut)
 		GoalieBreakawayGap = 6, -- a skater this close behind a loose puck is still carrying it (a dash push)
+		-- Build 57: the goalie reads the play, not just who is near. A skater is a threat only coming
+		-- at the net (GoalieThreatSpeed studs/s toward it) inside the shooting cone in front of it
+		-- (|z| up to GoalieConeSlope per stud out, plus half the net), and only that comes out to
+		-- challenge. A loose puck behind the net within GoalieRetrieveRange is fetched only with no
+		-- opponent within GoalieRetrieveSafe of it (else it stays home against the wraparound).
+		GoalieThreatSpeed = 4,
+		GoalieConeSlope = 0.84,
+		GoalieRetrieveRange = 14,
+		GoalieRetrieveSafe = 12,
 		-- Build 40: every bot goalie reads a shot quicker and, on this share of shots aimed well off
 		-- its body, dashes across for it (only practice goalies did before). Measured on 200 random
 		-- slot shots: match goalies save 51% (was 42%), lone-player goalies 52% (was 48%), practice
@@ -424,6 +514,9 @@ local Config = table.freeze({
 		EasyGoalieReaction = 0.18, -- Build 40: 0.24 (was 0.42)
 		EasyGoalieDiveChance = 0.62, -- Build 40: 0.5
 		EasyGoalieSlowRadius = 9,
+		-- Build 42: while every player on the ice has played fewer than this many whole matches, the
+		-- bot goalies they shoot at play like a lone player's (Easy* above), so new players score early.
+		NewcomerMatches = 3,
 		-- Build 36: free-practice goalies (one in each net) read a shot this fast and dash across
 		-- on this share of shots aimed away from them. Still beatable in the corners.
 		PracticeGoalieReaction = 0.06, -- Build 40: 0.08 (was 0.16)
@@ -438,6 +531,12 @@ local Config = table.freeze({
 		PokeRange = 6.5, -- carrier this close to the bot: poke at it
 		PatienceSeconds = 4, -- left alone in the bot's half this long: one push of pressure
 		PressureBurst = 1.6,
+		-- Build 47: a carrier who stands still with the puck (anywhere, their own half included)
+		-- gets pressed. After StallSeconds within StallMove studs of one spot the nearest bot goes
+		-- in and keeps going while they stay put; StallDoubleAfter seconds later a second bot joins.
+		StallSeconds = 2.5,
+		StallMove = 4,
+		StallDoubleAfter = 2,
 		Names = table.freeze({
 			"Moose", "Pip", "Biscuit", "Dex", "Waffles", "Tank",
 			"Nugget", "Sully", "Bean", "Rocket", "Maple", "Gus",

@@ -34,6 +34,21 @@ local NEAR_BODIES = 40 -- other skaters this close (to you or your puck) are bum
 local MAX_BODIES = 8
 local PREDICT_SWITCH = 12 -- a closer puck within this range takes over the prediction
 local PREDICT_KEEP = 18
+-- Build 55: besides that one, up to EXTRA_MAX more shared pucks within EXTRA_RANGE of you are
+-- predicted too (Prediction.setExtraPucks), so any puck your stick can reach reacts at once.
+local EXTRA_RANGE = 16
+local EXTRA_MAX = 3
+-- A listed puck stays listed out to EXTRA_KEEP, and while it is moving out to PREDICT_FAR (and
+-- ahead of the rest), so a shot from it doesn't fall back to late snapshots mid-flight.
+local EXTRA_KEEP = 22
+local extraIds: { [number]: boolean } = {}
+local extraWas: { [number]: boolean } = {}
+local extraPick: { { id: number, d: number } } = {}
+local extraPool: { { id: number, d: number } } = {}
+local puckOrder: { number } = {} -- the predicted pucks' ids in snapshot (server step) order
+local function byKey(a: { id: number, d: number }, b: { id: number, d: number }): boolean
+	return a.d < b.d
+end
 -- A puck you are predicting stays predicted while it is moving (your shot or pass in flight) or
 -- still near: handing it to the snapshots mid-flight drew it a round trip in the past, so it
 -- jumped back and hung in the air (Build 27).
@@ -67,6 +82,7 @@ type Deps = {
 
 local deps: Deps
 local active = false
+local watching = false -- Build 57: in a pond 3v3, drawing the pond round the big rink (no skater here)
 local myId: number? = nil
 local input = Sim.newInput()
 local stepCount = 0
@@ -148,7 +164,7 @@ end
 local function defaultObjective()
 	Hud.setObjective(
 		"THE POND",
-		`Open rink to the north, mini games to the south. Stand in the orange ring by the big rink to join a 3v3. {Prefs.label("addPuck")} drops your own puck. MENU to leave.`
+		`Open rink to the north, mini games to the south and west. Stand in the orange ring by the big rink to join a 3v3. {Prefs.label("addPuck")} drops your own puck. MENU to leave.`
 	)
 end
 
@@ -179,17 +195,35 @@ local function setTargetLit(index: number, lit: boolean)
 	end
 end
 
+-- Build 55: RING RUN's rings: made ones green, the next one gold, the rest (or all, idle) cyan.
+local RING_IDLE = Color3.fromRGB(80, 210, 255)
+local RING_NEXT = Color3.fromRGB(255, 200, 40)
+local RING_MADE = Color3.fromRGB(96, 224, 140)
+local function paintRings(nextRing: number)
+	local scene = deps.scene()
+	if not scene then
+		return
+	end
+	for i = 1, #PondLayout.RINGS do
+		local ring = scene:FindFirstChild(`RunRing{i}`, true)
+		if ring and ring:IsA("BasePart") then
+			ring.Color = if nextRing == 0 then RING_IDLE elseif i < nextRing then RING_MADE elseif i == nextRing then RING_NEXT else RING_IDLE
+		end
+	end
+end
+
 local function clearTargets()
 	for i = 1, 4 do
 		setTargetLit(i, false)
 	end
+	paintRings(0)
 end
 
 local GREEN = Color3.fromRGB(96, 224, 140)
 local ORANGE = Color3.fromRGB(255, 166, 60)
 
 local function onEvent(msg: any)
-	if type(msg) ~= "table" or not active then
+	if type(msg) ~= "table" or not (active or (watching and msg.kind == "Roster")) then
 		return
 	end
 	local kind = msg.kind
@@ -210,7 +244,7 @@ local function onEvent(msg: any)
 	elseif kind == "Busy" then
 		Hud.toast(`{msg.name} is playing {msg.title}. Wait for your turn.`, false)
 	elseif kind == "Goal" then
-		Fx.horn(msg.x, msg.z)
+		-- Build 60: no horn for goals on the open pond (only a pond 3v3 player hears their match's horn).
 		if msg.scorer == myId and not msg.game then
 			Hud.banner("GOAL!", nil, Color3.fromRGB(222, 52, 56), 1.4, `SHOT SPEED: {math.round((msg.speed or 0) * 10) / 10} KPH`)
 		end
@@ -218,6 +252,10 @@ local function onEvent(msg: any)
 		if msg.phase == "start" then
 			game = { id = msg.id, title = msg.title, text = msg.text, startedAt = msg.startedAt or 0, limit = msg.limit or 60, extra = "" }
 			clearTargets()
+			if msg.id == "Rings" then
+				paintRings(1)
+				game.extra = `Ring 1 of {msg.rings or #PondLayout.RINGS}`
+			end
 			Hud.banner(msg.title, "GO!", ORANGE, 1.2)
 		elseif msg.phase == "progress" and game then
 			if msg.startedAt then
@@ -236,6 +274,12 @@ local function onEvent(msg: any)
 				if msg.gate == msg.gates then
 					game.extra = "All gates! Now score."
 				end
+			elseif msg.id == "Rings" and msg.ring then
+				paintRings(msg.ring + 1)
+				game.extra = `Ring {math.min(msg.ring + 1, msg.rings)} of {msg.rings}`
+				if msg.ring < msg.rings then
+					Hud.banner("RING!", `{msg.ring} OF {msg.rings}`, GREEN, 0.7)
+				end
 			elseif msg.id == "Speed" then
 				game.extra = `Shot {msg.shots} of 5   best {msg.best} KPH`
 				if msg.speed then
@@ -248,6 +292,7 @@ local function onEvent(msg: any)
 			end
 		elseif msg.phase == "end" then
 			game = nil
+			paintRings(0)
 			Hud.banner(msg.title, msg.text, if msg.record then GREEN else ORANGE, 2.6, if msg.record then "NEW POND RECORD!" else nil)
 			defaultObjective()
 		end
@@ -300,7 +345,7 @@ local function choosePuck(snap: Protocol.PondSnapshot, me: Protocol.PondSkaterSn
 end
 
 local function onSnapshot(packet: any)
-	if not active or typeof(packet) ~= "buffer" then
+	if not (active or watching) or typeof(packet) ~= "buffer" then
 		return
 	end
 	local snap = scratch or Protocol.newPondSnapshot()
@@ -371,6 +416,74 @@ local function onSnapshot(packet: any)
 		predictedId = nil
 		Prediction.resetPuck()
 	end
+	-- Build 55: the other shared pucks within reach, nearest first (a listed puck that is moving
+	-- first of all). Entries come from a pool: this runs with every snapshot.
+	table.clear(extraPick)
+	table.clear(extraWas)
+	for id in extraIds do
+		extraWas[id] = true
+	end
+	for i = 1, snap.puckCount do
+		local p = snap.pucks[i]
+		if p.id ~= predictedId and not p.private then
+			local dx, dz = p.x - me.x, p.z - me.z
+			local d = dx * dx + dz * dz
+			local key: number? = nil
+			if d < EXTRA_RANGE * EXTRA_RANGE then
+				key = d
+			elseif extraWas[p.id] then
+				local moving = p.vx * p.vx + p.vz * p.vz + p.vy * p.vy > MOVING * MOVING
+				if moving and d < PREDICT_FAR * PREDICT_FAR then
+					key = -1
+				elseif d < EXTRA_KEEP * EXTRA_KEEP then
+					key = d
+				end
+			end
+			if key then
+				local n = #extraPick + 1
+				local entry = extraPool[n]
+				if not entry then
+					entry = { id = 0, d = 0 }
+					extraPool[n] = entry
+				end
+				entry.id, entry.d = p.id, key
+				extraPick[n] = entry
+			end
+		end
+	end
+	table.sort(extraPick, byKey)
+	table.clear(extraIds)
+	-- Pucks kept because they are moving take at most EXTRA_MAX - 1 slots: one is always free
+	-- for a puck that has just come within reach.
+	local taken, movers = 0, 0
+	for i = 1, #extraPick do
+		if taken >= EXTRA_MAX then
+			break
+		end
+		local entry = extraPick[i]
+		if entry.d >= 0 or movers < EXTRA_MAX - 1 then
+			if entry.d < 0 then
+				movers += 1
+			end
+			taken += 1
+			extraIds[entry.id] = true
+		end
+	end
+	Prediction.setExtraPucks(extraIds)
+	table.clear(puckOrder)
+	for i = 1, snap.puckCount do
+		local id = snap.pucks[i].id
+		if id == predictedId or extraIds[id] then
+			table.insert(puckOrder, id)
+		end
+	end
+	Prediction.setPuckOrder(puckOrder, predictedId)
+	for id in extraIds do
+		local p = snap.puckById[id]
+		if p then
+			Prediction.reconcileExtra(id, p.x, p.y, p.z, p.vx, p.vy, p.vz)
+		end
+	end
 end
 
 function Pond.init(d: Deps)
@@ -399,6 +512,7 @@ function Pond.isActive(): boolean
 end
 
 function Pond.start()
+	Pond.watch(false)
 	active = true
 	myId = nil
 	predictedId = nil
@@ -408,6 +522,7 @@ function Pond.start()
 	lastArrival, gap, interpDelay = 0, 1 / 30, 0.08
 	queueHeld, queueFired = 0, false
 	game = nil
+	Fx.setPondPuck(true) -- Build 51: standard black pucks only on the pond
 	Sim.useLayout(L)
 	Prediction.setLayout(L)
 	Prediction.reset()
@@ -428,6 +543,10 @@ function Pond.stop()
 	Prediction.setPredicting(false)
 	Prediction.reset()
 	Prediction.setPuckSolo(false)
+	table.clear(extraIds)
+	Prediction.setExtraPucks(extraIds)
+	table.clear(puckOrder)
+	Prediction.setPuckOrder(puckOrder, nil)
 	Prediction.setLayout(nil)
 	Sim.useLayout(nil)
 	for id, view in views do
@@ -443,6 +562,7 @@ function Pond.stop()
 		puckParts[id] = nil
 	end
 	matchPuck.Parent = nil
+	Fx.setPondPuck(false)
 	game = nil
 	Hud.setObjective(nil, nil)
 	Hud.setMatchWidgets(true)
@@ -619,6 +739,11 @@ function Pond.render(alpha: number, dt: number, renderClock: number): (Vector3, 
 			local b = newer.pucks[i]
 			local a = older.puckById[b.id] or b
 			local x, y, z = a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t
+			-- Build 55: a puck within reach is drawn where its prediction has it.
+			local predicted = if extraIds[b.id] then Prediction.renderExtra(b.id, alpha, dt) else nil
+			if predicted then
+				x, y, z = predicted.X, predicted.Y, predicted.Z
+			end
 			if b.id ~= featured then
 				local part = puckParts[b.id]
 				if not part then
@@ -690,6 +815,94 @@ function Pond.render(alpha: number, dt: number, renderClock: number): (Vector3, 
 	end
 
 	return focus, velocity, px, py, pz, pvx, pvz
+end
+
+-- Build 57: a pond 3v3 plays on the big rink in the middle of the shared pond. Its players keep
+-- seeing the pond round it (everyone skating outside, their pucks), interpolated from the pond's
+-- snapshots with no prediction (Prediction belongs to the match while they play).
+function Pond.watch(on: boolean)
+	if active or on == watching then
+		return
+	end
+	watching = on
+	myId = nil
+	newestTick = -1
+	ringHead, ringCount = 0, 0
+	lastArrival, gap, interpDelay = 0, 1 / 30, 0.08
+	if not on then
+		for id, view in views do
+			view:destroy()
+			views[id] = nil
+		end
+		table.clear(states)
+		table.clear(wasLifted)
+		table.clear(farDt)
+		table.clear(puckAt)
+		for id, part in puckParts do
+			part:Destroy()
+			puckParts[id] = nil
+		end
+	end
+end
+
+function Pond.renderWatch(dt: number, renderClock: number)
+	if not watching then
+		return
+	end
+	local older, newer, t = bracket(renderClock - interpDelay)
+	table.clear(seen)
+	table.clear(used)
+	if older and newer then
+		for i = 1, newer.skaterCount do
+			local b = newer.skaters[i]
+			local a = older.skaterById[b.id] or b
+			viewFor(b.id)
+			local state = states[b.id]
+			state.x = a.x + (b.x - a.x) * t
+			state.z = a.z + (b.z - a.z) * t
+			state.vx = a.vx + (b.vx - a.vx) * t
+			state.vz = a.vz + (b.vz - a.vz) * t
+			state.yaw = lerpAngle(a.yaw, b.yaw, t)
+			state.radius = a.radius + (b.radius - a.radius) * t
+			state.charging, state.active, state.charge = b.charging, b.active, b.charge
+			state.stunned, state.lifted, state.lofting, state.sprinting = b.stunned, b.lifted, b.lofting, b.sprinting
+			state.visible = true
+			seen[b.id] = true
+		end
+		local puckColor = Fx.plainPuckColor()
+		for i = 1, newer.puckCount do
+			local b = newer.pucks[i]
+			local a = older.puckById[b.id] or b
+			local part = puckParts[b.id]
+			if not part then
+				part = makePuckPart(puckFolder)
+				puckParts[b.id] = part
+			end
+			part.Parent = puckFolder
+			part.CFrame = CFrame.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t) * CFrame.Angles(0, 0, math.pi / 2)
+			if part.Color ~= puckColor then
+				part.Color = puckColor
+			end
+			used[b.id] = true
+		end
+	end
+	for id, view in views do
+		if seen[id] then
+			view:update(states[id], dt)
+		else
+			view:destroy()
+			views[id] = nil
+			states[id] = nil
+			wasLifted[id] = nil
+		end
+	end
+	for id, part in puckParts do
+		if not used[id] then
+			part:Destroy()
+			puckParts[id] = nil
+			puckAt[id] = nil
+		end
+	end
 end
 
 -- Every drawn skater, for the see-through glow.

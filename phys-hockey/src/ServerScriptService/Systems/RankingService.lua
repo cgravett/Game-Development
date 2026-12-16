@@ -13,6 +13,8 @@ local UserService = game:GetService("UserService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Protocol = require(ReplicatedStorage:WaitForChild("Shared"):WaitForChild("Protocol"))
 local PlayerData = require(script.Parent.Parent:WaitForChild("Data"):WaitForChild("PlayerData"))
+local Schema = require(script.Parent.Parent:WaitForChild("Data"):WaitForChild("Schema"))
+local BadgeService = require(script.Parent:WaitForChild("BadgeService"))
 
 local RankingService = {}
 
@@ -40,6 +42,16 @@ local function store(stat: string): OrderedDataStore
 		stores[stat] = s
 	end
 	return s
+end
+
+-- Build 45: the WEEK and MONTH boards rank points scored this week / this month (UTC). Each
+-- period is its own ordered store, so a new week starts empty.
+local function periodName(period: string): string
+	local t = os.time()
+	return if period == "week" then `points_w{Schema.weekOf(t)}` else `points_m{Schema.monthOf(t)}`
+end
+local function periodStore(period: string): OrderedDataStore
+	return store(periodName(period))
 end
 
 local function canWrite(): boolean
@@ -73,6 +85,28 @@ local function writePlayer(player: Player)
 			end
 		end
 	end
+	-- Build 45: this week's and this month's points.
+	local period = PlayerData.periodPoints(player)
+	if period then
+		for _, which in { "week", "month" } do
+			local value = math.floor(tonumber((period :: any)[which]) or 0)
+			local ds = periodStore(which)
+			local key = periodName(which)
+			if value > 0 and last[key] ~= value then
+				local ok = pcall(function()
+					ds:UpdateAsync(tostring(player.UserId), function(old: number?)
+						if old and old >= value then
+							return nil
+						end
+						return value
+					end)
+				end)
+				if ok then
+					last[key] = value
+				end
+			end
+		end
+	end
 end
 
 -- Display names in one batched call per refresh, cached; unknown ids show neutrally.
@@ -98,9 +132,17 @@ end
 
 local function readBoards()
 	local anyOk = false
+	-- Build 45: the period boards are read with the stat boards (keys "week" and "month").
+	local sources: { { key: string, ds: OrderedDataStore } } = {}
 	for _, stat in Protocol.RankingStats do
+		table.insert(sources, { key = stat, ds = store(stat) })
+	end
+	table.insert(sources, { key = "week", ds = periodStore("week") })
+	table.insert(sources, { key = "month", ds = periodStore("month") })
+	for _, source in sources do
+		local stat = source.key
 		local ok, page = pcall(function()
-			return store(stat):GetSortedAsync(false, TOP_N):GetCurrentPage()
+			return source.ds:GetSortedAsync(false, TOP_N):GetCurrentPage()
 		end)
 		if ok and type(page) == "table" then
 			anyOk = true
@@ -149,6 +191,15 @@ function RankingService.init(rankingsRemote: RemoteEvent)
 			end
 			readBoards()
 			remote:FireAllClients(payload())
+			-- Build 45: number 1 on the all-time, this week's or this month's points board gets
+			-- its badge (only while in a server: Roblox awards to players who are in the game).
+			for board, badge in { points = "alltime", week = "weekly", month = "monthly" } do
+				local top = boards[board] and boards[board][1]
+				local player = top and top.value > 0 and Players:GetPlayerByUserId(top.userId)
+				if player then
+					BadgeService.earn(player, badge)
+				end
+			end
 			task.wait(REFRESH_SECONDS)
 		end
 	end)

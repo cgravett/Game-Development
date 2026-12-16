@@ -37,6 +37,10 @@ local levelLabel: TextLabel
 local xpFill: Frame
 local xpLabel: TextLabel
 local rewardLabel: TextLabel
+-- Build 53: the server sends this match's reward just before the post-game state, and show()
+-- runs after it (both from the reward handler and on the Final phase). Remember that it came,
+-- so show() doesn't put "counting rewards..." back over it (every result line was being wiped).
+local rewardShown = false
 local scoreLine: TextLabel
 local winnerTags: { TextLabel } = {}
 local tables: { { rows: { { TextLabel } } } } = {}
@@ -110,7 +114,7 @@ local function fillTable(t: { rows: { { TextLabel } } }, state: any, team: numbe
 		local entry = state.roster[slot]
 		local s = state.stats[slot]
 		local row = t.rows[r]
-		row[1].Text = string.upper(entry.name) .. (if entry.bot then "  (BOT)" else "")
+		row[1].Text = string.upper(entry.name) -- Build 58: names only (the game never points out bots)
 		row[1].TextColor3 = if slot == mySlot then Color3.fromRGB(255, 230, 120) else Color3.new(1, 1, 1)
 		for i, key in KEYS do
 			row[i + 1].Text = tostring(s[key] or 0)
@@ -240,7 +244,7 @@ function Results.init(screen: ScreenGui, callbacks: Callbacks)
 		Parent = header,
 	})
 	boardClock = Ui.label("5:00", 24, nil, GOLD, {
-		FontFace = Ui.SportItalic,
+		FontFace = Ui.Sport, -- Build 46: the italic face's colon looks like a dot
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, -18, 0, 0),
 		Size = UDim2.new(0.4, 0, 1, -5),
@@ -290,7 +294,9 @@ function Results.show(state: any, mySlot: number?)
 	scoreLine.Text = `{state.scores[1]}-{state.scores[2]}`
 	winnerTags[1].Visible = state.winner == 1
 	winnerTags[2].Visible = state.winner == 2
-	rewardLabel.Text = if mySlot then "counting rewards..." else "spectating"
+	if not rewardShown then
+		rewardLabel.Text = if mySlot then "counting rewards..." else "spectating"
+	end
 	root.Visible = true
 	if UserInputService.GamepadEnabled and playAgainButton then
 		GuiService.SelectedObject = playAgainButton
@@ -318,7 +324,8 @@ function Results.setReward(reward: any)
 	-- Build 35: half the score comes back as coins.
 	local scoreCoins = tonumber(reward.scoreCoins) or 0
 	local earned = if scoreCoins > 0 then `+{scoreCoins} COINS   ` else ""
-	rewardLabel.Text = earned .. level .. pass .. (if reward.late then "   LATE JOIN: NO LOSS" else "")
+	rewardShown = true
+	rewardLabel.Text = earned .. level .. pass .. (if reward.late then "   LATE JOIN: LOSS NOT COUNTED" else "")
 	-- Rank change, and any weekly challenge this match completed.
 	if type(reward.eloAfter) == "number" and type(reward.eloBefore) == "number" and reward.eloAfter ~= reward.eloBefore then
 		local diff = reward.eloAfter - reward.eloBefore
@@ -326,6 +333,8 @@ function Results.setReward(reward: any)
 		local sign = if diff > 0 then "+" else ""
 		local change = if after > before then `  RANK UP: {Rank.name(after)}!` elseif after < before then `  {Rank.name(after)}` else ""
 		rewardLabel.Text ..= `   {sign}{diff} ELO{change}`
+	elseif reward.casual then
+		rewardLabel.Text ..= "   POND GAME: NO ELO" -- Build 56: casual pickup never moves ELO
 	end
 	if type(reward.challengesDone) == "table" and #reward.challengesDone > 0 then
 		-- Build 32: collected from the menu's challenge card.
@@ -336,6 +345,7 @@ end
 
 function Results.hide()
 	root.Visible = false
+	rewardShown = false
 	if GuiService.SelectedObject and GuiService.SelectedObject:IsDescendantOf(root) then
 		GuiService.SelectedObject = nil
 	end

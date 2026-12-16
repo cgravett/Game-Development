@@ -4,7 +4,7 @@ Games I've designed and built: a browser geography game with a Windows desktop a
 
 | Game | Platform | Genre | Code | Play |
 | --- | --- | --- | --- | --- |
-| [🏒 Phys Hockey](#-phys-hockey) | Roblox | Physics sports, 3v3 | [`phys-hockey/`](phys-hockey/) | 🚧 In development, launching soon |
+| [🏒 Phys Hockey](#-phys-hockey) | Roblox | Physics sports, 3v3 | [`phys-hockey/`](phys-hockey/) | [Play on Roblox](https://www.roblox.com/games/99968788977302/PhysHockey) |
 | [🎤 Clamillion](#-clamillion) | Roblox | Game-show trivia | [`clamillion/`](clamillion/) | [Play on Roblox](https://www.roblox.com/games/109597980629770/CLAMILLION-Trivia-Game-Show) |
 | [🌍 Worldbound](#-worldbound) | Web + Windows | Geography / exploration | [`worldbound/`](worldbound/) | [Play in browser](https://worldbound-explorer.grantexec-0223.chatgpt.site) |
 
@@ -12,18 +12,18 @@ Games I've designed and built: a browser geography game with a Windows desktop a
 
 ## 🏒 Phys Hockey
 
-> 🚧 **Work in progress:** not published on Roblox yet, but close!
+> ✅ **Out now on Roblox:** [play Phys Hockey](https://www.roblox.com/games/99968788977302/PhysHockey).
 
 **A fast, physics-driven 3v3 hockey game.** You control your skater and stick separately to swing, charge shots, lift the puck, pass, and check. Every bounce comes from a custom physics engine instead of Roblox's built-in physics.
 
 - **Custom physics simulation** in pure Luau, running at a fixed 60 ticks per second
 - **Competitive netcode**: a server-authoritative design, client-side prediction, and a compact binary protocol
 - **AI bots** (field players and goalies) that play under the same rules as people
-- **TV-style goal replays**, an X-ray view of hidden pucks, and three rinks
+- **TV-style goal replays**, an X-ray view of hidden pucks, and ten rinks
 - **The Pond**: a shared open world with pickup games and mini-games
-- **Progression**: ranked ELO, a 50-tier season pass, daily challenges, and a cosmetics shop
+- **Progression**: ranked ELO, a 50-tier season pass, daily challenges, badges, redeem codes, and a cosmetics shop with a Starter Pack
 
-📖 [Full write-up →](phys-hockey/README.md) · about 46 scripts and 32,000 lines of strict-typed Luau
+🎮 [Play on Roblox](https://www.roblox.com/games/99968788977302/PhysHockey) · 📖 [Full write-up →](phys-hockey/README.md) · about 56 scripts and 43,000 lines of strict-typed Luau
 
 ---
 

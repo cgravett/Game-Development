@@ -23,12 +23,15 @@ Protocol.Remotes = {
 	PondCue = "PondCue", -- UnreliableRemoteEvent, server to pond players (impact sounds)
 	PondEvent = "PondEvent", -- RemoteEvent, server to pond players (roster, mini games, goals)
 	Idle = "Idle", -- RemoteEvent, server to owner (idle warning: seconds left, 0 = sent to the lobby, -1 = cleared)
+	Party = "Party", -- RemoteEvent, both ways (Build 44: lobby parties; Invite / Accept / Decline / Leave, State / Invite / Notice / Follow)
 }
 
 -- Global boards shown on the RANKINGS tab, keyed by the career stat they rank.
 Protocol.RankingStats = { "points", "wins", "goals", "assists", "saves", "shots" }
 
-Protocol.Actions = { Hello = true, Play = true, Leave = true, Pond = true, LeavePond = true, PlayPond = true, PondPuck = true, Again = true, SkipReplay = true, TutorialStart = true, TutorialDone = true, StillHere = true, ClaimLogin = true }
+Protocol.Actions = { Hello = true, Play = true, Leave = true, Pond = true, LeavePond = true, PlayPond = true, PondPuck = true, Again = true, SkipReplay = true, TutorialStart = true, TutorialDone = true, StillHere = true, ClaimLogin = true,
+	-- Build 51: analytics reports from the client (checked on the server: Analytics.luau).
+	TutorialStep1 = true, TutorialStep2 = true, TutorialStep3 = true, TutorialStep4 = true, TutorialStep5 = true, ShopOpen = true, TutorialSkip = true }
 
 Protocol.CueKinds = { Hit = 1, Shot = 2, Board = 3, Post = 4, Check = 5, Body = 6, Save = 7, Bottle = 8, Land = 9, BodyAir = 10 }
 
@@ -43,6 +46,7 @@ export type Frame = {
 	lift: boolean?,
 	loft: boolean?,
 	brake: boolean?,
+	spin: number?, -- Build 51: the spin shot press (-1 counterclockwise, +1 clockwise)
 }
 
 export type SkaterSnap = {
@@ -109,7 +113,7 @@ function Protocol.encodeInput(phaseId: number, frames: { Frame }, first: number,
 		buffer.writei8(b, o + 5, i8(f.moveZ))
 		buffer.writei16(b, o + 6, i16(f.aimX * 32767))
 		buffer.writei16(b, o + 8, i16(f.aimZ * 32767))
-		buffer.writeu8(b, o + 10, (if f.charge then 1 else 0) + (if f.sprint then 2 else 0) + (if f.lift then 4 else 0) + (if f.loft then 8 else 0) + (if f.brake then 16 else 0))
+		buffer.writeu8(b, o + 10, (if f.charge then 1 else 0) + (if f.sprint then 2 else 0) + (if f.lift then 4 else 0) + (if f.loft then 8 else 0) + (if f.brake then 16 else 0) + (if f.spin == -1 then 32 elseif f.spin == 1 then 64 else 0))
 		o += FRAME_BYTES
 	end
 	return b
@@ -138,7 +142,7 @@ function Protocol.decodeInput(b: any, maxFrames: number): (number?, { Frame }?)
 		local flags = buffer.readu8(b, o + 10)
 		local moveX, moveZ = buffer.readi8(b, o + 4) / 127, buffer.readi8(b, o + 5) / 127
 		local aimX, aimZ = buffer.readi16(b, o + 6) / 32767, buffer.readi16(b, o + 8) / 32767
-		if flags > 31 or moveX * moveX + moveZ * moveZ > 1.05 or aimX * aimX + aimZ * aimZ > 1.05 then
+		if flags > 95 or moveX * moveX + moveZ * moveZ > 1.05 or aimX * aimX + aimZ * aimZ > 1.05 then
 			return nil, nil
 		end
 		frames[i] = {
@@ -152,6 +156,7 @@ function Protocol.decodeInput(b: any, maxFrames: number): (number?, { Frame }?)
 			lift = bit32.btest(flags, 4),
 			loft = bit32.btest(flags, 8),
 			brake = bit32.btest(flags, 16),
+			spin = if bit32.btest(flags, 32) then -1 elseif bit32.btest(flags, 64) then 1 else nil,
 		}
 		o += FRAME_BYTES
 	end

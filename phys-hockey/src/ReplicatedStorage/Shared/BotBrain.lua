@@ -34,6 +34,8 @@ export type BotState = {
 }
 
 local rng = Random.new()
+-- Build 51: the spin shot (Sim.stepStick): one full turn of the stick in this many fixed ticks.
+local SPIN_TICKS = math.round(STICK.SpinShotTime / Config.Tick)
 
 function BotBrain.newState(): BotState
 	return { timer = rng:NextNumber() * BOTS.ThinkInterval, releaseAt = 0, charging = false, target = nil }
@@ -94,6 +96,28 @@ local function setMove(input: Sim.Input, s: Sim.Skater, target: Vector3, slowRad
 	end
 	local scale = math.min(1, dist / slowRadius) / dist
 	input.moveX, input.moveZ = dx * scale, dz * scale
+end
+
+-- Build 57: the goalie's moves end on their spot. Its speed toward it is capped at what it can
+-- brake from in the distance left (measured braking, below), so skating back to the
+-- crease no longer overshoots it by about 5 studs and swings back out (measured: 16 -> 1 -> 9).
+local function arriveAt(input: Sim.Input, s: Sim.Skater, target: Vector3, slowRadius: number)
+	local dx, dz = target.X - s.pos.X, target.Z - s.pos.Z
+	local dist = math.sqrt(dx * dx + dz * dz)
+	if dist < 0.3 and s.vel.Magnitude < 2 then
+		input.moveX, input.moveZ = 0, 0
+		return
+	end
+	-- Measured: a skater reversing its input sheds about 40 studs/s each second, after a lag.
+	-- slowRadius still eases the last stretch (an easy goalie settles more slowly).
+	local maxSpeed = Config.Skater.MaxSpeed
+	local speed = math.min(maxSpeed, math.sqrt(2 * 20 * dist), maxSpeed * dist / slowRadius)
+	local wantX, wantZ = if dist > 1e-3 then dx / dist * speed else 0, if dist > 1e-3 then dz / dist * speed else 0
+	-- Ask for a little more than the gap to the wanted velocity, so drift is braked, not kept.
+	local cx, cz = wantX + (wantX - s.vel.X) * 0.6, wantZ + (wantZ - s.vel.Z) * 0.6
+	local m = math.sqrt(cx * cx + cz * cz) / maxSpeed
+	local scale = if m > 1 then 1 / (m * maxSpeed) else 1 / maxSpeed
+	input.moveX, input.moveZ = cx * scale, cz * scale
 end
 
 local function aimError(): number
@@ -195,6 +219,17 @@ local function thinkGoalie(w: Sim.World, s: Sim.Skater, st: BotState, attack: nu
 		return o.team ~= s.team or st.practice == true
 	end
 	input.sprint = false
+	-- Build 57: how fast a skater is coming at this net, and whether a spot is in the shooting
+	-- cone in front of it (a carrier wide on the boards or below the goal line is not).
+	local function closing(o: Sim.Skater): number
+		local to = goal - Vector3.new(o.pos.X, 0, o.pos.Z)
+		local d = to.Magnitude
+		return if d > 1e-3 then Vector3.new(o.vel.X, 0, o.vel.Z):Dot(to / d) else 0
+	end
+	local function inCone(p: Vector3): boolean
+		local fx = (p.X - ownX) * attack
+		return fx > 2 and math.abs(p.Z) <= fx * BOTS.GoalieConeSlope + GOAL.Width / 2
+	end
 	-- Build 35: a puck pushed ahead on a dash is off the blade, but the skater right behind it
 	-- (further from this net than the puck) is still carrying it in.
 	-- A puck going faster than a skater can (a shot) is never "carried".
@@ -205,7 +240,8 @@ local function thinkGoalie(w: Sim.World, s: Sim.Skater, st: BotState, attack: nu
 			if foe(o) and not o.goalie then
 				local op = Vector3.new(o.pos.X, 0, o.pos.Z)
 				local gap = (op - pp).Magnitude
-				if gap < best and (op - goal).Magnitude > puckToNet then
+				-- Build 57: and only one coming at the net (a skater idling near a loose puck is not).
+				if gap < best and (op - goal).Magnitude > puckToNet and closing(o) > BOTS.GoalieThreatSpeed then
 					carrier, best = o, gap
 				end
 			end
@@ -255,11 +291,17 @@ local function thinkGoalie(w: Sim.World, s: Sim.Skater, st: BotState, attack: nu
 		end
 	end
 	st.goalieZ = z
+	-- Build 36: a puck already in the net is a goal; leave it there (practice goalies used to
+	-- dig every goal back out).
+	local inNet = (pp.X - ownX) * attack < -GOAL.LineWidth and (pp.X - ownX) * attack > -GOAL.Depth and math.abs(pp.Z) < GOAL.Width / 2
 	local charge = false
 	if carrier and foe(carrier) then
 		local c = Vector3.new(carrier.pos.X, 0, carrier.pos.Z)
 		local range = if st.easy then BOTS.EasyGoalieChargeRange else BOTS.GoalieChargeRange
-		if (c - goal).Magnitude < range and (c.X - ownX) * attack > 2 and oneOnOne(w, s, carrier, goal) then
+		-- Build 57: a clear breakaway only: in the cone and coming at the net (or already on top of
+		-- it in front), with nobody back. Wide, slowing or turned away, it is back on its arc.
+		local threat = inCone(c) and (closing(carrier) > BOTS.GoalieThreatSpeed or (c - goal).Magnitude < BOTS.GoalieChargeOut + 3)
+		if threat and (c - goal).Magnitude < range and oneOnOne(w, s, carrier, goal) then
 			charge = true
 			-- Build 35: out along the line to the puck, a share of the way (cutting the angle), and
 			-- only right onto the puck once the shooter is close; never past GoalieChargeOut.
@@ -274,25 +316,52 @@ local function thinkGoalie(w: Sim.World, s: Sim.Skater, st: BotState, attack: nu
 			setMove(input, s, target, 1)
 		end
 	end
-	if not charge then
-		setMove(input, s, Vector3.new(x, 0, z), if st.practice then 3 elseif st.easy then BOTS.EasyGoalieSlowRadius else 4)
+	-- Build 57: a loose puck behind the net, close by, with no opponent near it: go and get it
+	-- (then the clear below sends it up the boards and the arc brings the goalie straight back).
+	-- An opponent near it could wrap it round or feed the slot, so then it holds the post.
+	local behind = out < 1.5
+	local retrieve = false
+	local aimAt = puck.pos
+	if behind and not st.practice and not carrier and not inNet and puck.pos.Y < 1.5 and (pp - goal).Magnitude < BOTS.GoalieRetrieveRange then
+		retrieve = true
+		for _, o in w.skaters do
+			if foe(o) and not o.goalie and (Vector3.new(o.pos.X, 0, o.pos.Z) - pp).Magnitude < BOTS.GoalieRetrieveSafe then
+				retrieve = false
+			end
+		end
+	end
+	if retrieve and not charge then
+		-- Round the post first (the net is solid), then onto the puck.
+		local side = if pp.Z >= 0 then 1 else -1
+		local gx = (s.pos.X - ownX) * attack
+		if gx > -1 and math.abs(s.pos.Z) < GOAL.Width / 2 + 2.5 then
+			local corner = Vector3.new(ownX - attack, 0, side * (GOAL.Width / 2 + 3.5))
+			arriveAt(input, s, corner, 1)
+			-- The stick leads the way round: pointed at the puck it would hook the net.
+			aimAt = corner + (corner - s.pos) * 2
+		else
+			setMove(input, s, pp, 1)
+		end
+	elseif not charge then
+		arriveAt(input, s, Vector3.new(x, 0, z), if st.practice then 3 elseif st.easy then BOTS.EasyGoalieSlowRadius else 4)
 	end
 
-	-- Build 36: a puck already in the net is a goal; leave it there (practice goalies used to
-	-- dig every goal back out).
-	local inNet = (pp.X - ownX) * attack < -GOAL.LineWidth and math.abs(pp.Z) < GOAL.Width / 2
 	local dist = (puck.pos - s.pos).Magnitude
 	if dist < STICK.Reach + 1.5 and not incoming and not inNet then
 		-- Clear the zone: line the blade up with the puck, then tap it up the ice.
 		local bladeGap = (Vector3.new(puck.pos.X, 0, puck.pos.Z) - s.blade).Magnitude
 		if bladeGap < 3 and s.stickState == Sim.IDLE and not st.charging then
-			setShotAim(input, s, Vector3.new(s.pos.X + attack * 40, 0, s.pos.Z + (if puck.pos.Z < 0 then -18 else 18)), puck.pos, aimError())
+			-- Build 57: from behind the net, up the boards (never back across its own net).
+			local clearTo = if behind
+				then Vector3.new(ownX + attack * 14, 0, if puck.pos.Z < 0 then -30 else 30)
+				else Vector3.new(s.pos.X + attack * 40, 0, s.pos.Z + (if puck.pos.Z < 0 then -18 else 18))
+			setShotAim(input, s, clearTo, puck.pos, aimError())
 			beginSwing(w, st, input, 0.05)
 			return
 		end
 	end
 	if not st.charging then
-		setAim(input, s, puck.pos, 0)
+		setAim(input, s, aimAt, 0)
 	end
 end
 
@@ -660,6 +729,27 @@ local function thinkChase(w: Sim.World, s: Sim.Skater, st: BotState, attack: num
 		return "dig"
 	end
 
+	-- Build 55: a puck an opponent is about as close to is a race: skate straight at it with the
+	-- blade toward it, instead of circling round behind it to set up a carry (measured in the
+	-- face-off lab: a bot winger lost the loose draw to a player skating straight in). The blade gets
+	-- there first and the ordinary contact moves the puck; the carry below takes over once it is on.
+	-- It applies to any loose puck, not only after a face-off (a 50-50 puck is a race in open play
+	-- too). A foe who is stunned or has the stick lifted can't take it, so isn't a race.
+	if dist < 14 and s.stickState == Sim.IDLE and bladeDistance(s, flatPuck) > FACE + 1.3 then
+		local foeGap = math.huge
+		for _, o in w.skaters do
+			if o.team ~= s.team and not o.goalie and o.stun <= 0 and not o.lifted then
+				foeGap = math.min(foeGap, (Vector3.new(o.blade.X, 0, o.blade.Z) - flatPuck).Magnitude)
+			end
+		end
+		if foeGap < bladeDistance(s, flatPuck) + 3 then
+			input.sprint = dist > 6 and s.stamina > 0.3
+			setAim(input, s, flatPuck, 0)
+			moveVel(input, puckVel + capped(toPuck * 5, Config.Skater.SprintMaxSpeed))
+			return "race"
+		end
+	end
+
 	-- Collect and carry: the puck rides on the blade's face with the stick out to one side,
 	-- and the skater pushes it toward the slot (or off the boards).
 	local dir = carryDirection(if dist > 8 then spot else flatPuck, attack)
@@ -745,11 +835,41 @@ local function thinkChase(w: Sim.World, s: Sim.Skater, st: BotState, attack: num
 	return "collect"
 end
 
+-- Build 47: how long a puck carrier has stood still: seconds since they last moved StallMove studs
+-- from where they settled. Shared by every bot (kept per world, on the carrier), so all of them
+-- read the same clock however their thinks are staggered.
+local stallOf: { [any]: { [Sim.Skater]: { at: Vector3, since: number } } } = setmetatable({}, { __mode = "k" }) :: any
+local function stalledFor(w: Sim.World, carrier: Sim.Skater?): number
+	local byWorld = stallOf[w]
+	if not byWorld then
+		byWorld = setmetatable({}, { __mode = "k" }) :: any
+		stallOf[w] = byWorld
+	end
+	if not carrier then
+		table.clear(byWorld)
+		return 0
+	end
+	local flat = Vector3.new(carrier.pos.X, 0, carrier.pos.Z)
+	local rec = byWorld[carrier]
+	if not rec or (flat - rec.at).Magnitude > BOTS.StallMove then
+		-- A new carrier, or they moved: start counting again from here.
+		table.clear(byWorld)
+		byWorld[carrier] = { at = flat, since = w.time }
+		return 0
+	end
+	return w.time - rec.since
+end
+
 -- Against a carrier: step up and take the puck only in the cases BOTS lists; otherwise give them
 -- space (contain).
 local function shouldPressure(w: Sim.World, s: Sim.Skater, st: BotState, carrier: Sim.Skater, attack: number): boolean
 	local any = st :: any
 	if (any.pressureUntil or 0) > w.time then
+		return true
+	end
+	-- Build 47: standing still with the puck, anywhere on the ice, draws the nearest bot in.
+	if stalledFor(w, carrier) > BOTS.StallSeconds then
+		any.pressureUntil = w.time + BOTS.PressureBurst
 		return true
 	end
 	local own = Vector3.new(-attack * GOAL.X, 0, 0)
@@ -1022,7 +1142,169 @@ local function isHuman(st: BotState, o: Sim.Skater?): boolean
 	return o ~= nil and humans ~= nil and humans[o.slot] ~= nil
 end
 
+-- Build 56 review: how late a player's centre sees the drop and gets a swipe to the server: the
+-- round trip (Player:GetNetworkPing, Roblox docs) plus the client's interpolation delay, capped.
+-- 0 for a bot, and in the sim tests (their humans table holds true, not a Player).
+local function foeLag(st: BotState, o: Sim.Skater?): number
+	local humans = (st :: any).humans
+	local p = if humans and o then humans[o.slot] else nil
+	if typeof(p) ~= "Instance" or not p:IsA("Player") then
+		return 0
+	end
+	local ok, rtt = pcall(function()
+		return (p :: Player):GetNetworkPing()
+	end)
+	if not ok or type(rtt) ~= "number" or rtt ~= rtt then
+		return 0
+	end
+	return math.clamp(rtt + Config.InterpDelay, 0, BOTS.FaceoffLagCap)
+end
+
 local DRAW_REACH = STICK.Reach + STICK.BladeLength * 0.3 -- the puck on the outer blade
+
+-- Build 51: the face-off charge. The bot taking the draw is armed while the puck hangs over the
+-- dot (drawArmed, kept until it actually drops). On the drop tick it gets a think at once
+-- (BotBrain.think) and charges the puck at FaceoffChargePace of top speed (no dash, a little random pace),
+-- stick held up and out at the puck. It aims the draw along the line from the puck to a
+-- supporting teammate on its own side (team 2 is the mirror image: attack flips every X). The
+-- moment the blade is in touching range it plays a spin shot (tryChargeSpin, checked every tick):
+-- the stick comes down and turns into the puck, and the sim fires it once, along that line, under the normal contact rules (a stick
+-- in the way blocks it, the charge can check the other centre off the puck). It hands back to
+-- the normal brain once it has swung, a teammate has the puck, the puck has left the dot or
+-- FaceoffDrawWindow has passed.
+local CHARGE_REACH = STICK.Reach + STICK.BladeLength * 0.45 -- body to puck when the spin starts
+
+local function endCharge(st: BotState)
+	local any = st :: any
+	any.drawCharge = nil
+	any.chargeLine = nil
+	any.drawDone = any.dropTime
+end
+
+local function thinkFaceoffCharge(w: Sim.World, s: Sim.Skater, st: BotState, attack: number, carrierNow: Sim.Skater?): boolean
+	local any = st :: any
+	local input = s.input
+	local puck = w.puck
+	local flatPuck = Vector3.new(puck.pos.X, 0, puck.pos.Z)
+	if
+		w.time - any.drawCharge > BOTS.FaceoffDrawWindow
+		or flatPuck.Magnitude > 10
+		or (carrierNow ~= nil and carrierNow ~= s and carrierNow.team == s.team)
+		or s.spinLock > 0
+		or st.charging
+	then
+		endCharge(st)
+		return false
+	end
+	if any.chargeFor ~= any.drawCharge then
+		any.chargeFor = any.drawCharge
+		-- A supporting teammate (not the goalie seat), picked at random each face-off; with none,
+		-- a spot back in its own end on either side.
+		local mates = {}
+		for _, o in w.skaters do
+			if o ~= s and o.team == s.team and not o.goalie then
+				table.insert(mates, o)
+			end
+		end
+		local mate = if #mates > 0 then mates[rng:NextInteger(1, #mates)] else nil
+		any.chargeMate = mate
+		any.chargeTarget = insideRink(Vector3.new(-attack * 12, 0, if rng:NextNumber() < 0.5 then -12 else 12))
+		-- A little random pace each face-off, so two bot centres don't always meet on the same tick
+		-- (the lower slot would then always win, as skaters step in slot order).
+		any.chargePace = BOTS.FaceoffChargePace * rng:NextNumber(0.9, 1)
+		-- And a reaction once the puck is down, like a person's: against a player's centre long
+		-- enough that a quick player wins the draw; against a bot short, but random, so the tie
+		-- isn't settled by slot order.
+		local foe = faceoffFoe(w, s)
+		any.chargeReact = if isHuman(st, foe)
+			then rng:NextNumber(BOTS.FaceoffSpinReact[1], BOTS.FaceoffSpinReact[2]) + foeLag(st, foe)
+			else rng:NextNumber(0, BOTS.FaceoffSpinReact[1])
+		any.landedAt = nil
+	end
+	local target = any.chargeTarget :: Vector3
+	local mate = any.chargeMate :: Sim.Skater?
+	if mate then
+		-- Lead the teammate: where they will be when the pass gets there (they keep skating after
+		-- the drop; a pass to where they stood at the drop missed them).
+		local lead = (Vector3.new(mate.pos.X, 0, mate.pos.Z) - flatPuck).Magnitude / STICK.MinChargedSpeed
+		target = insideRink(Vector3.new(mate.pos.X + mate.vel.X * lead, 0, mate.pos.Z + mate.vel.Z * lead))
+	end
+	local line = target - flatPuck
+	local lineYaw = math.atan2(line.Z, line.X)
+	any.chargeLine = lineYaw
+	local toPuck = flatPuck - Vector3.new(s.pos.X, 0, s.pos.Z)
+	local dist = toPuck.Magnitude
+	turnStep = math.huge
+	-- The stick goes out at the puck, held up so the approach never nudges it; it comes down on the
+	-- spin. (A stick turned back along the line had to sweep half a turn through the other centre
+	-- to reach the puck, and stalled on its body: measured, it never fired.)
+	input.lift = true
+	-- Build 55: one dash off the mark on the drop (the press is a dash; held, it only dashes once),
+	-- while it has the stamina and is still well short of the puck.
+	input.sprint = w.time - any.drawCharge < 0.15 and dist > CHARGE_REACH + 3 and s.stamina >= Config.Skater.DashCost
+	input.charge = false
+	-- Build 56: already in reach of the dot (the centres now stand 3.5 from it) it holds its spot
+	-- while the puck is still falling: skating in, its body knocked the puck away in the air, 0.3 s
+	-- after the drop and before anyone could play it. Further out it skates in at once, as before.
+	local falling = puck.pos.Y > Config.Puck.Thickness / 2 + 0.3
+	if dist > 0.5 and not (falling and dist < CHARGE_REACH) then
+		moveVel(input, toPuck.Unit * Config.Skater.MaxSpeed * (any.chargePace or BOTS.FaceoffChargePace))
+	else
+		input.moveX, input.moveZ = 0, 0
+	end
+	if dist > 0.05 then
+		input.aimX, input.aimZ = toPuck.X / dist, toPuck.Z / dist
+	end
+	return true
+end
+
+-- Every tick while charging: start the spin shot the moment the blade is in touching range of the
+-- puck (the sim's own contact test still decides whether it fires), the stick is free and the
+-- puck is down on the ice. The spin turns from where the stick is; the shot's line is the
+-- charge line (input.spinYaw, bots only), so the draw goes back to the teammate.
+local CHARGE_TOUCH = STICK.BladeLength * 0.5 + Config.Puck.Radius + STICK.ShotForgiveness * 0.5
+local DRAW_CLEAR = math.rad(70) -- the draw line's least angle off the line back to the centre's own body
+local function tryChargeSpin(w: Sim.World, s: Sim.Skater, st: BotState): boolean
+	local any = st :: any
+	local lineYaw = any.chargeLine
+	if lineYaw == nil or any.drawCharge == nil or s.stickState ~= Sim.IDLE or s.spinLock > 0 or st.charging then
+		return false
+	end
+	local puck = w.puck
+	if puck.pos.Y > 1.2 then
+		return false
+	end
+	if any.landedAt == nil then
+		any.landedAt = w.time
+	end
+	if w.time - any.landedAt < (any.chargeReact or 0) then
+		return false
+	end
+	local gap = Vector3.new(puck.pos.X - s.pos.X, 0, puck.pos.Z - s.pos.Z).Magnitude
+	local touch = Vector3.new(puck.pos.X - s.blade.X, 0, puck.pos.Z - s.blade.Z).Magnitude
+	if gap > CHARGE_REACH or touch > CHARGE_TOUCH then
+		return false
+	end
+	-- The teammate is usually behind the centre, so the straight line back runs through the
+	-- centre's own body and the puck glanced off it (measured: 40 deg off line, lost to the other
+	-- team). Keep the line at least DRAW_CLEAR off the way back to the body: back and to the side.
+	local back = math.atan2(s.pos.Z - puck.pos.Z, s.pos.X - puck.pos.X)
+	local off = (lineYaw - back + math.pi) % (2 * math.pi) - math.pi
+	if math.abs(off) < DRAW_CLEAR then
+		lineYaw = back + (if off >= 0 then DRAW_CLEAR else -DRAW_CLEAR)
+	end
+	local input = s.input
+	any.spinTick = 0
+	any.spinYaw = s.aimYaw
+	any.spinDir = Sim.puckSide(s, puck.pos)
+	input.spin = any.spinDir
+	input.spinYaw = lineYaw
+	input.charge = false
+	input.lift = false
+	input.aimX, input.aimZ = math.cos(s.aimYaw), math.sin(s.aimYaw)
+	endCharge(st)
+	return true
+end
 
 local function thinkDraw(w: Sim.World, s: Sim.Skater, st: BotState, attack: number): boolean
 	local input = s.input
@@ -1119,6 +1401,47 @@ function BotBrain.think(w: Sim.World, s: Sim.Skater, role: Role, st: BotState, d
 		end
 	end
 
+	local anyState = st :: any
+	-- Build 51: a spin shot plays one tick at a time, outside the think gate: one full turn of
+	-- the stick in Stick.SpinShotTime from the captured line, the move input left as it was.
+	if anyState.spinTick ~= nil then
+		anyState.spinTick += 1
+		local k = anyState.spinTick :: number
+		local yaw = anyState.spinYaw + anyState.spinDir * 2 * math.pi * math.min(k, SPIN_TICKS) / SPIN_TICKS
+		input.spin = nil
+		input.spinYaw = nil
+		input.charge = false
+		input.lift = false
+		input.aimX, input.aimZ = math.cos(yaw), math.sin(yaw)
+		if k >= SPIN_TICKS then
+			anyState.spinTick = nil
+			anyState.goalYaw = nil
+		end
+		st.timer -= dt
+		return
+	end
+	input.spin = nil
+	input.spinYaw = nil
+	-- Build 30: note when a face-off puck is dropped (it hangs over the dot until then).
+	-- Build 51: checked every tick, so the drop is seen on the tick it happens; the bot taking
+	-- the draw stays armed until then, and gets a think on that same tick (the charge).
+	if w.puckHeld then
+		anyState.heldSeen = true
+		anyState.drawArmed = role ~= "Goalie" and role ~= "Dummy" and isCentre(s)
+	elseif anyState.heldSeen then
+		anyState.heldSeen = false
+		anyState.dropTime = w.time
+		if anyState.drawArmed then
+			anyState.drawCharge = w.time
+			st.timer = 0
+		end
+		anyState.drawArmed = false
+	end
+	if tryChargeSpin(w, s, st) then
+		st.timer -= dt
+		return
+	end
+
 	st.timer -= dt
 	if st.timer > 0 then
 		-- Between thinks, glide the stick toward the last think's aim so it turns at a steady rate
@@ -1136,16 +1459,6 @@ function BotBrain.think(w: Sim.World, s: Sim.Skater, role: Role, st: BotState, d
 	st.timer = BOTS.ThinkInterval
 	input.lift = false
 	;(st :: any).goalYaw = nil
-	-- Build 30: note when a face-off puck is dropped (it hangs over the dot until then).
-	do
-		local any = st :: any
-		if w.puckHeld then
-			any.heldSeen = true
-		elseif any.heldSeen then
-			any.heldSeen = false
-			any.dropTime = w.time
-		end
-	end
 
 	if role == "Dummy" then
 		input.moveX, input.moveZ = 0, 0
@@ -1187,8 +1500,12 @@ function BotBrain.think(w: Sim.World, s: Sim.Skater, role: Role, st: BotState, d
 	end
 	local dropTime = (st :: any).dropTime
 	local wing = s.slot ~= nil and ((s.faceoffIdx or s.slot) - 1) % 3 + 1 ~= 1
+	-- Build 55: once their own centre has won the draw (the last touch is a teammate's) the wingers
+	-- go for the puck instead of holding their lanes.
+	local lastTouch = if w.touch1 then w.skaters[w.touch1] else nil
 	local holdLane = wing and dropTime ~= nil and w.time - dropTime < BOTS.FaceoffGrace
 		and Vector3.new(w.puck.pos.X - s.pos.X, 0, w.puck.pos.Z - s.pos.Z).Magnitude > 6
+		and not (lastTouch ~= nil and lastTouch ~= s and lastTouch.team == s.team)
 	-- Build 34: the goalie seat lines up for the face-off with the other two and then chooses
 	-- each think: a loose puck near it while it is far from its net, it plays like a skater; its
 	-- team holding the puck deep in the other end, it steps up to the red line as an extra man;
@@ -1199,7 +1516,9 @@ function BotBrain.think(w: Sim.World, s: Sim.Skater, role: Role, st: BotState, d
 		local ownNet = Vector3.new(-attack * GOAL.X, 0, 0)
 		local fromNet = (Vector3.new(s.pos.X, 0, s.pos.Z) - ownNet).Magnitude
 		local hasIt = (Vector3.new(w.puck.pos.X, 0, w.puck.pos.Z) - Vector3.new(s.blade.X, 0, s.blade.Z)).Magnitude < CARRY_GAP
-		if hasIt or (fromNet > BOTS.GoalieChaseFromNet and puckGap < 9 and carrierNow == nil) then
+		-- Build 57: a puck on its stick by its own net is cleared from there (thinkGoalie), not
+		-- carried off up the ice; only a goalie already out past GoalieChaseFromNet plays it.
+		if (hasIt or (puckGap < 9 and carrierNow == nil)) and fromNet > BOTS.GoalieChaseFromNet then
 			goalieMode = "skate"
 		elseif carrierNow and carrierNow.team == s.team and attack * carrierNow.pos.X > BOTS.GoalieRoamLine then
 			goalieMode = "roam"
@@ -1224,14 +1543,30 @@ function BotBrain.think(w: Sim.World, s: Sim.Skater, role: Role, st: BotState, d
 		local homeward = move.Magnitude > 0.5 and move.Unit:Dot(home.Unit) > 0.7
 		input.sprint = input.sprint
 			or (far and homeward and not s.sprintHeld and s.dashCooldown <= 0 and s.stamina >= Config.Skater.DashCost)
+	elseif role ~= "Goalie" and not wing and dropTime ~= nil and (st :: any).drawCharge == dropTime
+		and thinkFaceoffCharge(w, s, st, attack, carrierNow)
+	then
+		-- Build 51: the face-off charge (thinkFaceoffCharge) has this think.
 	elseif role ~= "Goalie" and not wing and dropTime ~= nil and w.time - dropTime < BOTS.FaceoffDrawWindow
 		and (st :: any).drawDone ~= dropTime and not st.charging and (carrierNow == nil or isCentre(carrierNow))
 		and Vector3.new(w.puck.pos.X, 0, w.puck.pos.Z).Magnitude < 12
 		and thinkDraw(w, s, st, attack)
 	then
 		-- Build 39: the face-off draw (thinkDraw) has this think.
+	elseif role ~= "Goalie" and not wing and dropTime ~= nil and w.time - dropTime < BOTS.FaceoffPressSeconds
+		and carrierNow ~= nil and carrierNow.team ~= s.team
+	then
+		-- Build 55: lost the draw: the centre stays on the puck and contests it (chase and poke)
+		-- instead of backing off to hold a gap, for FaceoffPressSeconds after the drop.
+		thinkChase(w, s, st, attack)
 	elseif mateHasIt or holdLane then
 		thinkSupport(w, s, st, attack)
+	elseif role ~= "Goalie" and carrierNow and carrierNow.team ~= s.team and supportRank(w, s) == 1
+		and stalledFor(w, carrierNow) > BOTS.StallSeconds + BOTS.StallDoubleAfter
+	then
+		-- Build 47: still standing there two seconds after the first bot went in: the next nearest
+		-- bot doubles up on them.
+		thinkChase(w, s, st, attack)
 	elseif closestFieldSkater(w, s.team) == s then
 		local carrier = carrierNow
 		local branch
@@ -1264,15 +1599,19 @@ function BotBrain.think(w: Sim.World, s: Sim.Skater, role: Role, st: BotState, d
 		local centre = role ~= "Goalie" and not wing
 		local vsPlayer = isHuman(st, faceoffFoe(w, s))
 		local homeward = role == "Goalie" and goalieMode == "net"
-		if centre and vsPlayer and since < BOTS.FaceoffReaction then
+		-- Build 51: the charging centre goes on the drop (its pace is FaceoffChargePace).
+		local charged = (st :: any).chargeFor == dropTime
+		if charged then
+			-- no reaction pause or ease
+		elseif centre and vsPlayer and since < BOTS.FaceoffReaction then
 			input.moveX, input.moveZ = 0, 0
 		elseif since < BOTS.FaceoffEase and not homeward and (vsPlayer or not centre) then
 			-- Build 36: no bot (centre, winger or goalie seat) bursts onto the puck straight after the drop.
 			input.moveX *= BOTS.FaceoffEaseSpeed
 			input.moveZ *= BOTS.FaceoffEaseSpeed
 		end
-		if since < BOTS.FaceoffCalm and not homeward then
-			input.sprint = false
+		if since < BOTS.FaceoffCalm and not homeward and not charged then
+			input.sprint = false -- (Build 55: except the charging centre's one dash off the mark)
 		end
 	end
 	-- A released swing keeps its line until it is over, or the shot would leave off it.

@@ -286,6 +286,11 @@ function Fx.init(parent: Instance)
 	puckShadow = makePart("PuckShadow", Vector3.new(0.03, d + 0.3, d + 0.3), Color3.new(0, 0, 0))
 	puckShadow.Shape = Enum.PartType.Cylinder
 	puckShadow.Transparency = 0.65
+	-- Build 46: lie flat from the start. A cylinder's axis is X, so before the first Fx.update the
+	-- puck stood on its edge at centre ice (seen in the lobby rink; the user spotted it).
+	puckPart.CFrame = CFrame.new(0, PUCK.Thickness / 2, 0) * RIGHT_ANGLE_Z
+	puckRing.CFrame = CFrame.new(0, 0.04, 0) * RIGHT_ANGLE_Z
+	puckShadow.CFrame = CFrame.new(0, 0.035, 0) * RIGHT_ANGLE_Z
 
 	local a0 = Instance.new("Attachment")
 	a0.Position = Vector3.new(0, 0, PUCK.Radius * 0.7)
@@ -381,12 +386,26 @@ local PUCK_BLACK = Color3.fromRGB(16, 16, 22)
 local PUCK_WHITE = Color3.fromRGB(240, 242, 248)
 local puckColor = PUCK_BLACK
 local puckStyle: string? = nil
+-- Build 51: on the pond every puck is the standard black puck, whatever style is equipped.
+local pondPuck = false
+local function dressMainPuck()
+	if puckPart then
+		Looks.dressPuck(puckPart, if pondPuck then nil else puckStyle, if pondPuck then PUCK_BLACK else puckColor)
+	end
+end
 function Fx.setIceColor(ice: Color3)
 	local dark = ice.R * 0.3 + ice.G * 0.59 + ice.B * 0.11 < 0.35
 	puckColor = if dark then PUCK_WHITE else PUCK_BLACK
-	if puckPart then
-		Looks.dressPuck(puckPart, puckStyle, puckColor)
+	dressMainPuck()
+end
+
+-- Build 51: the pond's pucks (on while the pond runs): plain and black, never the equipped style.
+function Fx.setPondPuck(on: boolean)
+	if on == pondPuck then
+		return
 	end
+	pondPuck = on
+	dressMainPuck()
 end
 
 -- The puck you see in your own games (your equipped Catalog "puck" item's style, nil = plain).
@@ -395,16 +414,14 @@ function Fx.setPuckStyle(style: string?)
 		return
 	end
 	puckStyle = style
-	if puckPart then
-		Looks.dressPuck(puckPart, puckStyle, puckColor)
-	end
+	dressMainPuck()
 end
 
 -- Build 37: the plain puck colour for this ice (black, or white on dark ice) and the equipped
 -- puck style, so extra pucks can match. A styled puck's own Color is its base under the style
 -- (white under the Galaxy decals), which is why copying it made extra pucks white.
 function Fx.plainPuckColor(): Color3
-	return puckColor
+	return if pondPuck then PUCK_BLACK else puckColor
 end
 
 function Fx.puckStyle(): string?
@@ -1915,7 +1932,8 @@ function Fx.update(px: number, py: number, pz: number, vx: number, vz: number)
 	puckPart.CFrame = at
 	puckRing.CFrame = CFrame.new(px, 0.04, pz) * RIGHT_ANGLE_Z
 	puckShadow.CFrame = CFrame.new(px, 0.035, pz) * RIGHT_ANGLE_Z
-	trail.Enabled = not reduceParticles and vx * vx + vz * vz > 2200
+	-- Build 46: no trail behind any puck (the user's call); the Trail stays built but off.
+	trail.Enabled = false
 	local color = if py > PUCK.Thickness then trailAir else trailGround
 	if color ~= trailShown then
 		trailShown = color

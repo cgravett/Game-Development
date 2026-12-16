@@ -122,6 +122,9 @@ local PAD_PS = {
 }
 
 -- The gamepad button for each action (Controls and Main.client read the same table).
+-- Build 55: the right stick points and sweeps the stick, so there is no controller Shoot. RT
+-- lifts the stick (was RB), LB still angles the blade up (puck lift), RB flips the camera (was
+-- R3). In a menu LB / RB change tabs instead (Main.client), never both.
 InputHints.Pad = {
 	dash = Enum.KeyCode.ButtonA,
 	brake = Enum.KeyCode.ButtonB,
@@ -146,10 +149,12 @@ local TOUCH = {
 	brake = "STOP",
 	lift = "LIFT",
 	loft = "CHIP",
+	shoot = "SHOOT",
 	reset = "PUCK",
 	addPuck = "+ PUCK",
 	goalie = "GOALIE",
 	menu = "MENU",
+	flip = "FLIP",
 }
 
 -- The name of the control for `action` on the current device, ready to drop into a sentence:
@@ -177,9 +182,9 @@ end
 
 function InputHints.swing(): string
 	if current == "pad" then
-		return "the right stick"
+		return "the right stick (point it where you want the stick)"
 	elseif current == "touch" then
-		return "your right thumb (drag anywhere on the right side)"
+		return "your right thumb (put it down on the right side, then drag left or right)"
 	end
 	return "the mouse (move it left and right)"
 end

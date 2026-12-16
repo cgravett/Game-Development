@@ -67,6 +67,13 @@ Sim.WINDING = 1
 Sim.ACTIVE = 2
 Sim.RECOVERY = 3
 
+-- Build 51: the spin shot's ACTIVE window: the whole turn (SpinShotTime) plus half a tick, so the
+-- last turning tick can still fire.
+local SPIN_SHOT_ACTIVE = STICK.SpinShotTime + Config.Tick * 0.5
+-- Build 51: an opposing spin blade this close to the puck when a spin shot fires is contesting
+-- the same puck (a face-off draw), and loses to the first hit.
+local SPIN_CONTEST_REACH = STICK.BladeLength + PUCK.Radius + STICK.ShotForgiveness
+
 export type Input = {
 	moveX: number,
 	moveZ: number,
@@ -77,6 +84,13 @@ export type Input = {
 	lift: boolean?, -- hold to raise the blade over the puck
 	loft: boolean?, -- hold to open the blade face so hits chip the puck up
 	brake: boolean?, -- hold to stop hard
+	-- Build 51: the touch and controller Shoot, sent on the press frame only: -1 spins the stick
+	-- counterclockwise seen from above (puck on the forehand), +1 clockwise (puck on the backhand).
+	-- That frame's aim is the captured shot direction.
+	spin: number?,
+	-- Build 51, server bots only (never sent by a client; Protocol has no field for it): the face-off
+	-- draw's line when it differs from where the stick points at the press.
+	spinYaw: number?,
 }
 
 export type Skater = {
@@ -101,6 +115,7 @@ export type Skater = {
 	aimYaw: number,
 	aimYawPrev: number, -- aim at the start of the tick, so substeps can sweep the blade
 	aimRadius: number,
+	aimRate: number?, -- Build 60: this skater's stick turn limit (players); nil = Stick.MaxAimRadiansPerSecond (bots)
 	blade: Vector3,
 	bladePrev: Vector3,
 	stickState: number,
@@ -110,6 +125,13 @@ export type Skater = {
 	swingSpeed: number,
 	swingLift: number,
 	swingUsed: boolean,
+	shotYaw: number, -- Build 51: the spin shot's line, captured at the press (Build 57: spins only)
+	spinShot: boolean?, -- Build 51: this ACTIVE swing is a touch/controller spin shot
+	spinShotDir: number?, -- Build 51: that spin's way round (-1 counterclockwise, +1 clockwise)
+	-- Build 54: a bot face-off draw names its line (input.spinYaw) and keeps the Build 51 launch
+	-- along it. A player's spin (no line) is only a fast turn: the blade's contact moves the puck.
+	spinLine: boolean?,
+	spinStep: number?, -- Build 51: this tick's sim-driven spin turn (radians, signed), nil when not spinning
 	lifted: boolean,
 	lofting: boolean,
 	cooldown: number,
@@ -488,6 +510,19 @@ function Sim.bladeYaw(yaw: number): number
 	return yaw + BLADE_ANGLE
 end
 
+-- Build 55: which way the touch SHOOT turns the stick (+1 = the angle going up, -1 = down).
+-- A turn round the body can only send the puck along the blade's path where it meets it, so
+-- with one fixed way round (Builds 51-54, always the forehand) the puck went wherever the blade
+-- happened to be heading at the puck: measured in a sim lab, half of all presses (52 of 104)
+-- left more than 90 degrees off screen up, 14 of 55 even with the puck in front. Turning the
+-- way whose path at the puck heads up the screen (upYaw) instead: 0 of 55 front-half pucks
+-- went back. The puck still moves only by blade contact; this picks the swing, not the shot.
+-- A puck behind the body has no way round that sends it up the screen; it goes off sideways.
+function Sim.shotSpinDir(skaterPos: Vector3, puckPos: Vector3, upYaw: number): number
+	local bearing = math.atan2(puckPos.Z - skaterPos.Z, puckPos.X - skaterPos.X)
+	return if math.sin(upYaw - bearing) >= 0 then 1 else -1
+end
+
 -- The stick is rigid, like part of the body: when its toe meets the boards, the boards push
 -- the whole skater back (and bounce them off a little) instead of the stick sliding inward.
 function Sim.resolveStick(pos: Vector3, vel: Vector3, yaw: number): (Vector3, Vector3)
@@ -583,6 +618,10 @@ function Sim.newSkater(slot: number, team: number): Skater
 		swingSpeed = 0,
 		swingLift = 0,
 		swingUsed = true,
+		shotYaw = yaw,
+		spinShot = false,
+		spinShotDir = -1,
+		spinLine = false,
 		lifted = false,
 		lofting = false,
 		cooldown = 0,
@@ -1074,13 +1113,16 @@ end
 -- Turns the stick toward the input's aim (rate-limited), levering the skater off the boards
 -- when the stick is turned into them. Its own step so the client can replay it when it corrects
 -- its prediction. locked: whether the skater is spun out (defaults to its own state).
-function Sim.turnAim(s: Skater, input: Input, dt: number, locked: boolean?)
+-- spinStep (Build 51): during a spin shot the sim turns the stick by exactly this much and the
+-- input's aim is ignored, so nobody can steer a spin (or turn for free during one). The client
+-- replays it from its own record, never from the skater's live state.
+function Sim.turnAim(s: Skater, input: Input, dt: number, locked: boolean?, spinStep: number?)
 	s.aimYawPrev = s.aimYaw
 	local aimMag = math.sqrt(input.aimX * input.aimX + input.aimZ * input.aimZ)
-	if aimMag > 0.01 then
-		local delta = wrapAngle(math.atan2(input.aimZ, input.aimX) - s.aimYaw)
+	if spinStep or aimMag > 0.01 then
+		local delta = if spinStep then spinStep else wrapAngle(math.atan2(input.aimZ, input.aimX) - s.aimYaw)
 		local spunOut = if locked ~= nil then locked else s.spinLock > 0
-		local maxTurn = (if spunOut then STICK.SpinLockedAimRate else STICK.MaxAimRadiansPerSecond) * dt
+		local maxTurn = (if spunOut then STICK.SpinLockedAimRate else (s.aimRate or STICK.MaxAimRadiansPerSecond)) * dt
 		local from = s.aimYaw
 		local to = wrapAngle(from + clamp(delta, -maxTurn, maxTurn))
 		-- A rigid stick can't pass through the boards, so turning it into them levers the skater
@@ -1090,7 +1132,9 @@ function Sim.turnAim(s: Skater, input: Input, dt: number, locked: boolean?)
 			local pos, vel = s.pos, s.vel
 			local tx, tz = toeAt(pos, to, HEEL_R)
 			local moved = 0
-			for _ = 1, 2 do -- twice, for a toe wedged into a corner
+			-- (Build 51: none during a spin shot's free turn, or spinning along the boards would be
+			-- a free push-off; the turn just stops at the wall.)
+			for _ = 1, if spinStep then 0 else 2 do -- twice, for a toe wedged into a corner
 				if LAYOUT and crossesWall(pos.X, pos.Z, tx, tz) then
 					break -- reaching through a wall: no lever, the turn just stops at it
 				end
@@ -1124,19 +1168,28 @@ end
 
 -- Rate-limited aim plus the Idle/Winding/Active/Recovery swing machine (chapters 19 and 20).
 function Sim.stepStick(s: Skater, input: Input, dt: number)
-	Sim.turnAim(s, input, dt)
+	-- Build 51: the spin shot's turn, one full turn over the SpinShotTime ticks after the press
+	-- (the press tick itself turns toward the input's aim as usual; so does the window's last tick).
+	local spinStep: number? = nil
+	if s.spinShot and s.stickState == Sim.ACTIVE and SPIN_SHOT_ACTIVE - s.stickTimer < STICK.SpinShotTime - dt * 0.5 then
+		spinStep = (s.spinShotDir or -1) * 2 * math.pi * dt / STICK.SpinShotTime
+	end
+	s.spinStep = spinStep
+	Sim.turnAim(s, input, dt, nil, spinStep)
 
 	-- Swing stamina: turning faster than the free rate drains it; empty means spun out.
 	local turnRate = math.abs(wrapAngle(s.aimYaw - s.aimYawPrev)) / dt
+	-- Build 51: the spin shot's own (sim-driven) turn costs no meter.
+	local freeRate = if spinStep then math.huge else STICK.SpinFreeRate
 	if s.spinLock > 0 then
 		-- Spun out: the bar refills through the lock-out, so it shows exactly when the stick is
 		-- free again, and it comes back full.
 		s.spinLock = math.max(0, s.spinLock - dt)
 		s.spin = 1 - s.spinLock / STICK.SpinLockSeconds
 		s.spinRest = 0
-	elseif turnRate > STICK.SpinFreeRate then
+	elseif turnRate > freeRate then
 		s.spinRest = 0
-		s.spin -= (turnRate - STICK.SpinFreeRate) * STICK.SpinDrainPerRadian * dt
+		s.spin -= (turnRate - freeRate) * STICK.SpinDrainPerRadian * dt
 		if s.spin <= 0 then
 			s.spin = 0
 			s.spinLock = STICK.SpinLockSeconds
@@ -1156,7 +1209,23 @@ function Sim.stepStick(s: Skater, input: Input, dt: number)
 	s.ignoreTimer = math.max(0, s.ignoreTimer - dt)
 
 	local state = s.stickState
-	if state == Sim.IDLE then
+	if state == Sim.IDLE and input.spin and input.spin ~= 0 then
+		-- Build 51: the touch/controller spin. The sim turns the stick one full turn in
+		-- SpinShotTime (spinStep above), so nobody can steer it or name its speed.
+		-- Build 57: the line is captured here, at the press: where the stick points (or, for a
+		-- server bot's face-off draw only, spinYaw). The first valid contact during the turn fires
+		-- the puck once along it (contactBlade's token), as the Build 51 handoff specified.
+		s.shotYaw = input.spinYaw or s.aimYaw
+		s.spinShotDir = if input.spin > 0 then 1 else -1
+		s.spinLine = input.spinYaw ~= nil
+		s.swingSpeed = if s.spinLine then STICK.DrawSpeed else STICK.MinChargedSpeed -- Build 55: a draw is a pass
+		s.swingLift = 0
+		s.swingUsed = false
+		s.spinShot = true
+		s.stickState = Sim.ACTIVE
+		s.stickTimer = SPIN_SHOT_ACTIVE
+		s.charge = 0
+	elseif state == Sim.IDLE then
 		if input.charge then
 			s.stickState = Sim.WINDING
 			s.windTime = 0
@@ -1183,6 +1252,7 @@ function Sim.stepStick(s: Skater, input: Input, dt: number)
 		s.stickTimer -= dt
 		if s.stickTimer <= 0 then
 			s.swingUsed = true
+			s.spinShot, s.spinLine = false, false
 			s.stickState = Sim.RECOVERY
 			s.stickTimer = STICK.RecoveryTime
 		end
@@ -1233,6 +1303,16 @@ local function closestOnBlade(px: number, pz: number, cx: number, cz: number, dx
 	return bx, bz, bh
 end
 Sim.closestOnBlade = closestOnBlade
+
+-- Build 51: which side of the blade a puck is on, from the stick alone (the skater's stance plays
+-- no part): +1 the backhand face (the blade's right), -1 the forehand face. A spin shot turns the
+-- stick into that face: +1 clockwise seen from above (yaw rising), -1 counterclockwise.
+function Sim.puckSide(s: Skater, puckPos: Vector3): number
+	local yaw = s.aimYaw + BLADE_ANGLE
+	local px, pz = math.cos(yaw), math.sin(yaw)
+	local side = (puckPos.X - s.blade.X) * -pz + (puckPos.Z - s.blade.Z) * px
+	return if side > 0 then 1 else -1
+end
 
 local World = {}
 Sim.World = World
@@ -1292,8 +1372,19 @@ Sim.recordTouch = recordTouch
 -- Build 34: the centre, back right and back left. The goalie seat lines up on the third spot
 -- (it skates back to its net, or not, after the drop: BotBrain).
 -- Build 36: the centres stand 5.5 from the dot (were 7), so the two taking the draw are closer.
+-- Build 56: 3.5. Measured with both sticks in their face-off posture (aim straight at the other
+-- end): each blade 0.29 studs from the puck's edge on the dot, the blades 1.98 apart with the
+-- 1.40 puck between them, the bodies 3.10 apart, each blade 1.63 from the other centre's body.
+-- At 5.5 the blades were 4.84 apart (1.72 to the puck). Both teams mirror this spot.
+-- Build 57: 5.30. Both centres pointing their sticks straight at each other leave exactly a
+-- puck's width plus a hair between the blades, so the puck drops on the dot touching neither:
+-- the closest a blade can get to the dot (any stick angle, heel-mid-toe path with the hook) is
+-- 0.91 = puck radius 0.70 + BladeThickness 0.16 + 0.05 air, the blades 1.50 apart round the
+-- 1.40 puck (measured, 0.125 deg steps). At 4.65 a stick pointed at the dot reached 0.26 from
+-- it (into the puck); at 3.5 the sticks pushed each other at some angle pairs (StickStickGap
+-- first touches inside 4.57), so at 5.30 nobody is pushed at the start; a dash still gets there.
 local FACEOFF_SPOTS = {
-	Vector3.new(-5.5, 0, 0),
+	Vector3.new(-5.3, 0, 0),
 	Vector3.new(-16, 0, 16),
 	Vector3.new(-16, 0, -16),
 }
@@ -1351,6 +1442,7 @@ function World.placeSkater(s: Skater, pos: Vector3)
 	s.stickTimer = 0
 	s.charge = 0
 	s.swingUsed = true
+	s.spinShot, s.spinLine = false, false
 	s.cooldown = 0
 	s.ignoreTimer = 0
 	s.spin = 1
@@ -1577,6 +1669,23 @@ local function slideToHeel(w: World, s: Skater, dt: number)
 	puck.vel = Vector3.new(bvx + rvx, puck.vel.Y, bvz + rvz)
 end
 
+-- Build 51: two spins at the same puck (a face-off): the first to hit wins. An opponent's spin
+-- sweeping right there can't fire, and its blade passes the puck for the rest of its turn. (Before,
+-- the stick that hit last always won: a full-speed sweep bats the puck at about 100 studs/s.) Only
+-- blades at the puck: a defender spinning further off can still block or one-time the shot.
+-- Build 54: also called when a player's spin really hits the puck by contact.
+local function claimSpin(w: World, s: Skater)
+	local puck = w.puck
+	for _, o in w.skaters do
+		if o ~= s and o.team ~= s.team and o.spinShot and o.stickState == Sim.ACTIVE
+			and (Vector3.new(o.blade.X - puck.pos.X, 0, o.blade.Z - puck.pos.Z)).Magnitude <= SPIN_CONTEST_REACH
+		then
+			o.swingUsed = true
+			o.ignoreTimer = math.max(o.ignoreTimer, o.stickTimer + 0.05)
+		end
+	end
+end
+
 local function contactBlade(w: World, s: Skater, fraction: number, prevFraction: number, prevPuck: Vector3)
 	local puck = w.puck
 	-- A lifted blade hovers just over the puck, so it passes underneath untouched.
@@ -1625,29 +1734,6 @@ local function contactBlade(w: World, s: Skater, fraction: number, prevFraction:
 		return
 	end
 
-	-- A validated swing token applies exactly one shot impulse.
-	-- It fires only once the swing has come down for ShotDelay (see GameConfig).
-	local swingDown = STICK.ActiveTime - s.stickTimer >= STICK.ShotDelay - 1e-6
-	if s.stickState == Sim.ACTIVE and swingDown and not s.swingUsed and dist <= touchR + STICK.ShotForgiveness then
-		s.swingUsed = true
-		s.ignoreTimer = STICK.ActiveTime - STICK.ShotDelay + 0.05
-		s.cooldown = STICK.ContactCooldown
-		local dir = Vector3.new(math.cos(s.aimYaw), 0, math.sin(s.aimYaw))
-		local planar = dir * s.swingSpeed + Vector3.new(s.vel.X, 0, s.vel.Z) * STICK.CarrySpeedShare
-		local lift = s.swingLift
-		if s.lofting then
-			lift = math.max(lift, math.min(STICK.MaxLoftSpeed, s.swingSpeed * STICK.LoftShare))
-		end
-		puck.vel = Vector3.new(planar.X, liftCap(lift, puck.pos.Y), planar.Z)
-		recordTouch(w, s.slot)
-		emit(w, "Shot", puck.pos.X, puck.pos.Z, s.swingSpeed, s.slot)
-		-- Build 38: where and how the shot left the stick, for the server's shot count (a goalie
-		-- smothering it can turn the puck in the very same tick).
-		local shotEvent = w.events[#w.events]
-		shotEvent.launchPos, shotEvent.launchVel = puck.pos, puck.vel
-		return
-	end
-
 	-- Speed of the blade where it meets the puck: the centre's speed plus the spin about it
 	-- (the heel by the body moves slower than the toe).
 	local omega = turn / Config.Tick
@@ -1667,6 +1753,64 @@ local function contactBlade(w: World, s: Skater, fraction: number, prevFraction:
 	if bladeSpeed > STICK.MaxBladeSpeed then
 		bladeVel = bladeVel / bladeSpeed * STICK.MaxBladeSpeed
 	end
+	-- A validated swing token applies exactly one shot impulse.
+	-- It fires only once the swing has come down for ShotDelay (see GameConfig).
+	-- Build 51: a spin shot needs no ShotDelay (nothing is raised), only the turn under way: it
+	-- can fire from the first spinning tick, and the rest of the turn never touches the puck.
+	-- Build 57: every spin fires a token again (Build 54 had a player's spin move the puck by bare
+	-- contact, which sent it off the blade's sweep, up to 176 degrees off line). The first valid
+	-- contact in the turn launches the puck once along the line captured at the press (shotYaw);
+	-- a charged swing launches along the stick at the firing tick, as in Build 46.
+	-- Build 63: a player's spin (touch SHOOT) moves the puck with the stick. Builds 57-62 fired
+	-- the token at the first tick the puck was in reach, along the line the stick pointed at the
+	-- press: the puck shot off along the shaft (often backwards on screen) before the blade had
+	-- moved, and the turn played afterwards without touching it. Now it fires only once the turn
+	-- is under way and the blade's face is sweeping into the puck, and the puck leaves the way the
+	-- blade is moving there (its sweep plus the skating), at that speed. Bot draws (spinLine)
+	-- keep their named line.
+	local playerSpin = s.spinShot and not s.spinLine
+	local swingDown = if s.spinShot
+		then SPIN_SHOT_ACTIVE - s.stickTimer >= Config.Tick * 0.5
+		else STICK.ActiveTime - s.stickTimer >= STICK.ShotDelay - 1e-6
+	if playerSpin and swingDown then
+		local m = math.sqrt(dx * dx + dz * dz)
+		local nx, nz = if m > 1e-6 then dx / m else 0, if m > 1e-6 then dz / m else 0
+		local sweepX, sweepZ = -(qz - s.pos.Z) * omega, (qx - s.pos.X) * omega
+		swingDown = s.spinStep ~= nil and sweepX * nx + sweepZ * nz > STICK.SpinShotMinApproach
+	end
+	if s.stickState == Sim.ACTIVE and swingDown and not s.swingUsed and dist <= touchR + STICK.ShotForgiveness then
+		s.swingUsed = true
+		s.ignoreTimer = if s.spinShot then s.stickTimer + 0.05 else STICK.ActiveTime - STICK.ShotDelay + 0.05
+		s.cooldown = STICK.ContactCooldown
+		local shotSpeed = s.swingSpeed
+		local planar
+		if playerSpin then
+			-- Build 63: along the blade's own motion where it meets the puck.
+			local capped = bladeVel.Magnitude
+			shotSpeed = clamp(capped, STICK.SpinShotMinSpeed, STICK.MaxBladeSpeed)
+			planar = if capped > 1e-3 then bladeVel / capped * shotSpeed else Vector3.zero
+		else
+			local yaw = if s.spinShot then s.shotYaw else s.aimYaw
+			local dir = Vector3.new(math.cos(yaw), 0, math.sin(yaw))
+			planar = dir * shotSpeed + Vector3.new(s.vel.X, 0, s.vel.Z) * STICK.CarrySpeedShare
+		end
+		local lift = s.swingLift
+		if s.lofting then
+			lift = math.max(lift, math.min(STICK.MaxLoftSpeed, shotSpeed * STICK.LoftShare))
+		end
+		puck.vel = Vector3.new(planar.X, liftCap(lift, puck.pos.Y), planar.Z)
+		recordTouch(w, s.slot)
+		emit(w, "Shot", puck.pos.X, puck.pos.Z, shotSpeed, s.slot)
+		-- Build 38: where and how the shot left the stick, for the server's shot count (a goalie
+		-- smothering it can turn the puck in the very same tick).
+		local shotEvent = w.events[#w.events]
+		shotEvent.launchPos, shotEvent.launchVel = puck.pos, puck.vel
+		if s.spinShot then
+			claimSpin(w, s)
+		end
+		return
+	end
+
 	local planarVel = Vector3.new(puck.vel.X, 0, puck.vel.Z)
 
 	-- The boards: where the puck sits against them and which way is back into the rink.
@@ -2135,8 +2279,13 @@ local function checkGoal(w: World, prev: Vector3)
 				assist = nil
 			end
 			local ownGoal = false
+			-- Build 45: the puck's very last touch was an opposing skater (not their goalie), after
+			-- the scorer's: a shot in off a defender (the secret badge, Main.server).
+			local lastTouch = w.touch1 and w.skaters[w.touch1]
+			local deflected = scorer ~= nil and lastTouch ~= nil and lastTouch.team ~= team and not lastTouch.goalie
 			table.insert(w.events, {
 				kind = "Goal",
+				deflected = deflected,
 				x = w.puck.pos.X,
 				z = w.puck.pos.Z,
 				strength = w.puck.vel.Magnitude,
@@ -2438,6 +2587,11 @@ local function stickHitsBodies(w: World, dt: number)
 end
 World.stickHitsBodies = stickHitsBodies
 
+-- Build 55: further than this from the puck (plus its travel this tick) no blade, pocket or body
+-- can touch it: the toe sits under 5 studs out, the widest touch test adds under 2.5, and a
+-- skater moves under 1 stud a tick even dashing. Kept well clear of that.
+local NEAR_PUCK = 14
+local nearScratch: { boolean } = {}
 local function stepPuck(w: World, dt: number)
 	local puck = w.puck
 	if w.puckHeld then
@@ -2450,6 +2604,22 @@ local function stepPuck(w: World, dt: number)
 	local sub = dt / substeps
 	local skaters = w.skaters
 	local count = #skaters
+	-- Build 55: only skaters that could reach the puck this tick are tested against it. Every
+	-- test below already returns at once for a blade or body this far away (so nothing changes
+	-- for them), but on the pond each of 40 puck worlds tested all 16 skaters four times a tick:
+	-- measured 14.3 ms a tick, 93% of it these tests, against a 16.7 ms budget. Same order and
+	-- the same tick rotation as before, so contested pucks resolve exactly as they did.
+	local near = nearScratch
+	do
+		local reach = NEAR_PUCK + Vector3.new(puck.vel.X, 0, puck.vel.Z).Magnitude * dt
+		local r2 = reach * reach
+		local p = puck.pos
+		for k = 1, count do
+			local o = skaters[k]
+			local dx, dz = o.pos.X - p.X, o.pos.Z - p.Z
+			near[k] = dx * dx + dz * dz < r2
+		end
+	end
 
 	for i = 1, substeps do
 		local prev = puck.pos
@@ -2487,19 +2657,26 @@ local function stepPuck(w: World, dt: number)
 			local fraction = i / substeps
 			local prevFraction = (i - 1) / substeps
 			for offset = 0, count - 1 do
-				contactBlade(w, skaters[(start + offset) % count + 1], fraction, prevFraction, prev)
+				local k = (start + offset) % count + 1
+				if near[k] then
+					contactBlade(w, skaters[k], fraction, prevFraction, prev)
+				end
 			end
 		end
 
 		if puck.pos.Y < PUCK.BodyHeight then
-			for _, s in skaters do
-				collideBody(w, s)
+			for k, s in skaters do
+				if near[k] then
+					collideBody(w, s)
+				end
 			end
 		end
 		if w.stickHits then
-			for _, s in skaters do
-				slideToHeel(w, s, sub)
-				holdPocket(w, s, sub)
+			for k, s in skaters do
+				if near[k] then
+					slideToHeel(w, s, sub)
+					holdPocket(w, s, sub)
+				end
 			end
 		end
 

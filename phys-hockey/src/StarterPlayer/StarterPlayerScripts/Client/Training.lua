@@ -1,6 +1,6 @@
 --!strict
 -- Training rink: a local World on the same Sim, isolated from the server match. The tutorial
--- is seven short drills (skate, dash, swing, dribble, pass, shoot, beat the goalie); each one
+-- is six short drills (skate, dash, swing, dribble, pass, shoot); each one
 -- finishes by doing the thing, never by reading. Prompts name the player's own controls
 -- (InputHints), a tip appears if a drill takes a while, and a lost puck comes back to the
 -- player. Finishing pays the reward (the server checks and pays; see Config.Tutorial). Then
@@ -19,6 +19,8 @@ local Fx = require(script.Parent.Fx)
 local InputHints = require(script.Parent.InputHints)
 
 local Training = {}
+-- Build 51: set by Main; called with the drill number (1-5) as each tutorial drill is passed.
+Training.onStepDone = nil :: ((number) -> ())?
 
 local World = Sim.World
 local TICK = Config.Tick
@@ -28,6 +30,9 @@ local COACH_SPOT = Vector3.new(56, 0, -18)
 local GOAL_AT = Vector3.new(Config.Goal.X, 0, 0)
 local GOAL2_AT = Vector3.new(-Config.Goal.X, 0, 0) -- Build 36: free practice's second goalie's net
 local RING_RADIUS = 5
+-- Build 45: the pass drill's ring round Coach Gus is much bigger (even experienced players
+-- missed the old 6-stud target). Any puck that reaches it counts.
+local PASS_RADIUS = 13
 local TIP_AFTER = 20 -- seconds on one drill before its tip shows
 local LOST_AFTER = 10 -- seconds a drill's puck sits untouched and far away before it comes back
 
@@ -196,7 +201,7 @@ local DRILLS: { Drill } = {
 		tip = function()
 			local device = InputHints.device()
 			return if device == "pad" then "Tip: roll the right stick round in a circle."
-				elseif device == "touch" then "Tip: drag your right thumb round in a circle."
+				elseif device == "touch" then "Tip: drag your right thumb to one side and hold it there, like the right stick."
 				else "Tip: keep moving the mouse the same way, left or right."
 		end,
 	},
@@ -222,26 +227,27 @@ local DRILLS: { Drill } = {
 		coach = true,
 		puck = "pass",
 	},
+	-- Build 50: the last step. The goalie drill (BEAT THE GOALIE) that came after it is gone.
 	{
 		title = "SHOOT",
 		text = function()
-			return "Shoot! Get to the puck and swing hard through it at the empty net."
+			-- Build 55: the controller sweeps with the right stick; phones keep the SHOOT button.
+			if InputHints.device() == "pad" then
+				return "Last one! Get the puck near the empty net, point your stick behind it with the right stick, then flick the right stick across to sweep it in."
+			elseif InputHints.device() == "touch" then
+				return `Last one! Get the puck on your stick near the empty net and {InputHints.press("shoot")}. Your stick whips round once and sweeps the puck away.`
+			end
+			return "Last one! Get to the puck and swing hard through it at the empty net."
 		end,
 		tip = function()
+			if InputHints.device() == "pad" then
+				return "Tip: the faster you flick the right stick across, the harder the shot."
+			elseif InputHints.device() == "touch" then
+				return "Tip: keep the puck beside you or in front. Your stick swings round the way that sends it up the screen."
+			end
 			return "Tip: get close, face the net, then swing fast across the puck."
 		end,
 		puck = "shot",
-	},
-	{
-		title = "BEAT THE GOALIE",
-		text = function()
-			return "Last one! Score on the goalie. Aim for the corners of the net."
-		end,
-		tip = function()
-			return "Tip: skate to one side first, then shoot at the far corner."
-		end,
-		goalie = true,
-		puck = "breakaway",
 	},
 }
 
@@ -268,6 +274,8 @@ local function showDrill()
 	if m then
 		local spot = arrowTarget
 		m.Transparency = if spot then 0.25 else 1
+		local r = if drill and drill.coach and not drill.ring then PASS_RADIUS else RING_RADIUS
+		m.Size = Vector3.new(0.1, r * 2, r * 2)
 		if spot then
 			m.CFrame = CFrame.new(spot + Vector3.new(0, 0.08, 0)) * CFrame.Angles(0, 0, math.pi / 2)
 		end
@@ -427,6 +435,11 @@ local function advance(w: Sim.World)
 	step += 1
 	if DRILLS[step] then
 		Hud.banner("NICE!", `STEP {step - 1} OF {#DRILLS} DONE`, Color3.fromRGB(96, 224, 140), 1.1)
+		-- Build 51: drills 1-5 report for the tutorial funnel (the last one is TutorialDone).
+		local report = Training.onStepDone
+		if tutorialMode and report then
+			report(step - 1)
+		end
 	end
 	startDrill(w)
 end
@@ -442,6 +455,7 @@ function Training.start(parent: Instance, pond: boolean?, tutorial: boolean?)
 	w.stickHits = true
 	w.goalsEnabled = true
 	player = Sim.newSkater(1, 1)
+	player.aimRate = Config.Stick.PlayerMaxAimRadiansPerSecond -- Build 60
 	goalie = Sim.newSkater(2, 2)
 	goalie.goalie = true
 	coach = Sim.newSkater(2, 1) -- shares slot 2 with the goalie; never on the ice together
@@ -740,7 +754,9 @@ function Training.step()
 			coach.input.aimX, coach.input.aimZ = toPlayer.Unit.X, toPlayer.Unit.Z
 		end
 	end
-	player.input.lift = Sim.holdLift(player, w.puck.pos, player.input.lift)
+	if not (player.input :: any).strike then
+		player.input.lift = Sim.holdLift(player, w.puck.pos, player.input.lift)
+	end
 	World.step(w, TICK)
 
 	if resetAt > 0 and w.time >= resetAt then
@@ -885,17 +901,17 @@ function Training.step()
 		end
 	elseif title == "PASS" then
 		-- The puck reaches Coach Gus after the player has played it.
-		if touchedThisDrill and near(w.puck.pos, coach.pos, 6) then
+		if touchedThisDrill and near(w.puck.pos, COACH_SPOT, PASS_RADIUS) then
 			Hud.toast("Great pass! Coach Gus sends it back.", true)
 			advance(w)
 		elseif w.idle < 0.1 then
 			missHinted = false -- just played it again
-		elseif touchedThisDrill and not missHinted and w.idle > 0.8 and w.puck.vel.Magnitude < 1.5 and not near(w.puck.pos, coach.pos, 8) and not near(w.puck.pos, player.pos, 6) then
+		elseif touchedThisDrill and not missHinted and w.idle > 0.8 and w.puck.vel.Magnitude < 1.5 and not near(w.puck.pos, COACH_SPOT, PASS_RADIUS + 2) and not near(w.puck.pos, player.pos, 6) then
 			-- The pass stopped short or slid past him: say how to have another go.
 			missHinted = true
 			Hud.toast(`Missed! {resetHint()} puts the puck back. Try again.`, false, 4)
 		end
-	elseif title == "SHOOT" or title == "BEAT THE GOALIE" then
+	elseif title == "SHOOT" then
 		if scored then
 			advance(w)
 		end
@@ -940,6 +956,22 @@ function Training.fill(alpha: number, states: { any }, dt: number): (number, num
 	end
 	local puck = prevPuck:Lerp(w.puck.pos, alpha)
 	return puck.X, puck.Y, puck.Z, w.puck.vel.X, w.puck.vel.Z
+end
+
+-- Build 55: the puck nearest the player (the main one or an added one), for the touch SHOOT.
+function Training.nearestPuck(): Vector3?
+	local w = world
+	if not w then
+		return nil
+	end
+	local best, bestD = w.puck.pos, (w.puck.pos - player.pos).Magnitude
+	for _, e in extras do
+		local d = (e.world.puck.pos - player.pos).Magnitude
+		if d < bestD then
+			best, bestD = e.world.puck.pos, d
+		end
+	end
+	return best
 end
 
 -- Build 40: the extra pucks' parts, for the x-ray.

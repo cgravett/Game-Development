@@ -126,6 +126,8 @@ local PREMIUM: { Reward } = {
 local TIER_COUNT = 50
 -- XP for each tier after the first (tier 1 is reached at once).
 SeasonPass.TierXp = 350
+-- Build 60: coins to jump straight to the next tier (PlayerData.skipTier; the server checks it all).
+SeasonPass.SkipTierCoins = 1000
 local function ladder(): { Tier }
 	local tiers = {}
 	for i = 1, TIER_COUNT do
@@ -145,12 +147,15 @@ SeasonPass.Seasons = {
 		-- saved under "S1" stays apart instead of being read against different tiers.
 		id = "S1B",
 		name = "SEASON 1 - FIRST FREEZE",
-		live = false, -- on hold until every reward is built; set true and set real dates to launch
-		startsAt = 1797292800, -- placeholder: 2026-12-15 00:00 UTC
+		live = true, -- Build 60: launches with the game, 19 Dec 2026 at noon US Eastern
+		startsAt = 1797699600, -- 2026-12-19 17:00 UTC (12:00 ET)
 		-- Build 32: six weeks. At 350 XP a tier a regular player finishes in about two; the rest
 		-- is room for everyone else.
-		endsAt = 1797292800 + 42 * 24 * 60 * 60, -- placeholder: 2027-01-26 00:00 UTC
-		premiumPassId = 0,
+		endsAt = 1797699600 + 42 * 24 * 60 * 60, -- 2027-01-30 17:00 UTC (six weeks)
+		-- Build 43: game pass 2098844218 (399 Robux), on sale (also on the game's Store tab, so it
+		-- can be bought before launch; premium applies once the season runs). GET PREMIUM in game
+		-- only works while the season runs.
+		premiumPassId = 2098844218,
 		tiers = ladder(),
 	},
 } :: { Season }

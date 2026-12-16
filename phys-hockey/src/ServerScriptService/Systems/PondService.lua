@@ -31,7 +31,8 @@ local MAX_CUES_PER_TICK = 6
 local CUE_RANGE = 140
 local GOAL_FX_RANGE = 95
 local PUCK_IDLE_HOME = 45 -- a loose shared puck nobody has touched for this long goes home
-local GAME_SECONDS = { Targets = 60, Slalom = 60, Speed = 60 }
+local GAME_SECONDS = { Targets = 60, Slalom = 60, Speed = 60, Rings = 60 }
+local RING_JUMP = 8 -- a puck that moved further than this in one tick was put back, not played
 local SPEED_SHOTS = 5
 local MISS_RETURN = 4 -- a missed mini-game puck still sliding comes back after this many untouched seconds
 
@@ -56,6 +57,8 @@ type Game = {
 	shots: number, -- hardest shot: attempts taken
 	best: number,
 	shotLive: boolean, -- hardest shot: the current puck has been hit and not yet counted
+	ring: number, -- ring run: the next ring
+	ringPrev: Vector3, -- ring run: the puck's position last tick
 }
 
 export type Member = {
@@ -81,11 +84,18 @@ world.goalsEnabled = true
 
 local members: { [Player]: Member } = {}
 local byId: { [number]: Member } = {}
+-- Build 57: players in a pond 3v3. Their game is on the big rink in the middle of this pond, so
+-- they keep receiving the pond (the skaters and pucks outside the boards) without a skater here.
+local watchers: { [Player]: boolean } = {}
 local pucks: { PuckEntry } = {} -- every puck; pucks[1] is the open rink's, stepped by World.step
 local usedPuckIds: { [number]: boolean } = {}
 local busy: { [string]: Member } = {}
 local records: { [string]: { name: string, value: number } } = {}
 local bots: { Sim.Skater } = {} -- Studio test skaters only (PondTestHook)
+-- Build 48 (Studio only, for filming): "stage" gives each test skater a role across the pond
+-- (a 3v3 on the open rink, a 3v3 on the lake, one at each mini game, roamers between them).
+type BotRole = { kind: string, group: number?, team: number?, phase: number, home: Vector3, target: Vector3? }
+local botRoles: { [number]: BotRole } = {}
 
 local snapshotRemote: any
 local cueRemote: any
@@ -176,8 +186,33 @@ local function rosterPayload(): any
 end
 
 function PondService.refreshRoster()
-	if next(members) then
-		broadcast(rosterPayload())
+	if next(members) or next(watchers) then
+		local payload = rosterPayload()
+		broadcast(payload)
+		for player in watchers do
+			eventRemote:FireClient(player, payload)
+		end
+	end
+end
+
+-- Build 57: exactly these players watch the pond (pond 3v3 players; never a pond member).
+function PondService.setWatchers(list: { Player })
+	local want: { [Player]: boolean } = {}
+	for _, player in list do
+		if not members[player] and player.Parent then
+			want[player] = true
+		end
+	end
+	for player in watchers do
+		if not want[player] then
+			watchers[player] = nil
+		end
+	end
+	for player in want do
+		if not watchers[player] then
+			watchers[player] = true
+			eventRemote:FireClient(player, rosterPayload())
+		end
 	end
 end
 
@@ -267,6 +302,8 @@ local function startGame(member: Member, station: PondLayout.Station)
 		shots = 0,
 		best = 0,
 		shotLive = false,
+		ring = 1,
+		ringPrev = station.spot,
 	}
 	member.game = game
 	if station.id ~= "Slalom" then
@@ -281,6 +318,7 @@ local function startGame(member: Member, station: PondLayout.Station)
 		startedAt = game.startedAt,
 		limit = GAME_SECONDS[station.id],
 		shots = if station.id == "Speed" then SPEED_SHOTS else nil,
+		rings = if station.id == "Rings" then #PondLayout.RINGS else nil,
 	})
 end
 
@@ -326,7 +364,8 @@ end
 
 local function respawnGamePuck(game: Game, delay: number)
 	if delay <= 0 then
-		placePuck(game.puck, game.station.spot)
+		placePuck(game.puck, game.puck.home)
+		game.ringPrev = game.puck.home -- the ring check never spans a respawn
 	else
 		game.puck.resetAt = world.time + delay
 	end
@@ -355,6 +394,8 @@ local function stepGame(member: Member)
 			finishGame(member, `Time! You hit {count} of 4 targets.`, nil)
 		elseif station.id == "Speed" then
 			finishGame(member, if game.best > 0 then `Time! Hardest shot {round1(game.best)} KPH.` else "Time! No shots on net.", if game.best > 0 then game.best else nil)
+		elseif station.id == "Rings" then
+			finishGame(member, `Time! You made {game.ring - 1} of {#PondLayout.RINGS} rings.`, nil)
 		else
 			finishGame(member, "Out of time. Try again!", nil)
 		end
@@ -398,6 +439,40 @@ local function stepGame(member: Member)
 			game.startedAt = 0
 			respawnGamePuck(game, 0)
 			progress(member, { id = "Slalom", reset = true, text = "Lost the puck. Back to the start and go again." })
+		end
+	elseif station.id == "Rings" then
+		-- Build 55: the puck's path this tick (on the ice, not put back) through the lit ring.
+		local from, to = game.ringPrev, puck.pos
+		game.ringPrev = to
+		local ring = PondLayout.RINGS[game.ring]
+		local a, b = Vector3.new(from.X, 0, from.Z), Vector3.new(to.X, 0, to.Z)
+		local ab = b - a
+		if ring and game.puck.resetAt == 0 and to.Y < 1 and ab.Magnitude < RING_JUMP then
+			local c = Vector3.new(ring.X, 0, ring.Y)
+			local len2 = ab:Dot(ab)
+			local t = if len2 > 1e-6 then math.clamp((c - a):Dot(ab) / len2, 0, 1) else 0
+			if (a + ab * t - c).Magnitude <= PondLayout.RING_RADIUS then
+				progress(member, { id = "Rings", ring = game.ring, rings = #PondLayout.RINGS })
+				game.puck.home = c
+				game.ring += 1
+				if game.ring > #PondLayout.RINGS then
+					local t2 = round1(elapsed(game))
+					finishGame(member, `Ring run in {t2} s!`, t2)
+					return
+				end
+			end
+		end
+		-- A puck left behind (stopped well away from you, untouched a while, or out of the area)
+		-- comes back to the last ring you made, so a missed pass costs time, not the run.
+		local flatPuck = Vector3.new(puck.pos.X, 0, puck.pos.Z)
+		local speed = Vector3.new(puck.vel.X, 0, puck.vel.Z).Magnitude
+		local fromMe = (flatPuck - flat).Magnitude
+		local fromHome = (flatPuck - game.puck.home).Magnitude
+		local stopped = speed < 1 and fromMe > 14 and pw.idle > 1.5
+		local gone = fromMe > 14 and pw.idle > MISS_RETURN
+		local away = (flatPuck - station.area).Magnitude > PondLayout.AREA_RADIUS
+		if game.puck.resetAt == 0 and fromHome > 3 and (stopped or gone or away) then
+			respawnGamePuck(game, 0)
 		end
 	else
 		-- Targets and hardest shot: a missed puck stays on the ice where it went, so you can see the
@@ -513,6 +588,7 @@ function PondService.join(player: Player): boolean
 	if members[player] then
 		return true
 	end
+	watchers[player] = nil -- Build 57: a member gets the snapshots as a member, not twice
 	local id: number? = nil
 	for i = 1, PondLayout.MAX_SKATERS do
 		if not byId[i] then
@@ -525,6 +601,7 @@ function PondService.join(player: Player): boolean
 		return false
 	end
 	local s = Sim.newSkater(id, 1)
+	s.aimRate = Config.Stick.PlayerMaxAimRadiansPerSecond -- Build 60: a player's stick limit
 	-- Arrivals spread round the spawn so nobody lands inside someone else.
 	local a = (id - 1) / PondLayout.MAX_SKATERS * math.pi * 2
 	local at = PondLayout.SPAWN + Vector3.new(math.cos(a) * 9, 0, math.sin(a) * 9)
@@ -555,6 +632,7 @@ function PondService.join(player: Player): boolean
 end
 
 function PondService.leave(player: Player)
+	watchers[player] = nil -- Build 57
 	local member = members[player]
 	if not member then
 		return
@@ -589,6 +667,19 @@ function PondService.queueFrames(player: Player, frames: { Protocol.Frame })
 	end
 	if #member.queue > SEC.MaxQueuedFrames then
 		local excess = #member.queue - SEC.TrimQueueTo
+		-- Build 51: a spin-shot press in a dropped frame moves onto the first kept one, so a
+		-- trimmed queue never loses the press the client has already played.
+		-- Its aim comes too: that aim is where the stick was at the press, and the spin's line.
+		local press = nil
+		for i = 1, excess do
+			if member.queue[i].spin then
+				press = member.queue[i]
+			end
+		end
+		local kept = member.queue[excess + 1]
+		if press and not kept.spin then
+			kept.spin, kept.aimX, kept.aimZ = press.spin, press.aimX, press.aimZ
+		end
 		table.move(member.queue, excess + 1, #member.queue, 1)
 		for i = #member.queue, #member.queue - excess + 1, -1 do
 			member.queue[i] = nil
@@ -634,7 +725,11 @@ local function consumeInputs()
 			input.aimX, input.aimZ = frame.aimX, frame.aimZ
 			input.charge, input.sprint = frame.charge, frame.sprint
 			input.lift, input.loft, input.brake = frame.lift, frame.loft, frame.brake
+			-- Build 51: the spin shot press, this frame only. Build 55: only its sign (which way
+			-- round, Sim.shotSpinDir) comes from the client; speed and length stay the sim's.
+			input.spin = if frame.spin == nil then nil elseif frame.spin > 0 then 1 else -1
 		else
+			input.spin = nil -- a held-over input never repeats a press
 			member.repeated += 1
 			if member.repeated > SEC.MaxRepeatedTicks then
 				input.moveX, input.moveZ = 0, 0
@@ -643,10 +738,45 @@ local function consumeInputs()
 			end
 		end
 	end
-	-- Studio test skaters wander in slow circles.
+	-- Studio test skaters wander in slow circles (or, "lively", skate from spot to spot on the lake).
 	for i, bot in bots do
-		local a = world.time * 0.5 + i * 1.7
-		bot.input.moveX, bot.input.moveZ = math.cos(a) * 0.6, math.sin(a) * 0.6
+		local role = botRoles[i]
+		if role then
+			local goal: Vector3
+			local speed = 1
+			if role.kind == "game" then
+				-- A 3v3: each skater runs its own figure of eight across that game's patch of ice, the
+				-- six spread round the loop, so the game reads as play from far above (chasing the
+				-- real puck piled them all on one spot).
+				local a = world.time * 0.45 + role.phase
+				local rx = 24 + (role.phase * 7) % 8
+				local rz = 9 + (role.phase * 5) % 5
+				goal = role.home + Vector3.new(math.cos(a) * rx, 0, math.sin(2 * a) * rz)
+			elseif role.kind == "station" then
+				-- Lining up a mini game: small turns around its start.
+				local a = world.time * 0.8 + role.phase
+				goal = role.home + Vector3.new(math.cos(a) * 3, 0, math.sin(a) * 3)
+				speed = 0.45
+			else
+				-- Roamers: skate between far-apart spots on the pond.
+				-- Each roamer follows the same long loop round the pond, spread apart on it.
+				local loop = { PondLayout.SPAWN, PondLayout.LAKE_PUCKS[1], Vector3.new(-90, 0, 20), Vector3.new(0, 0, -40), PondLayout.STATIONS[1].area, Vector3.new(110, 0, 10), PondLayout.LAKE_PUCKS[3] }
+				local idx = (role.group or (math.floor(role.phase * 2) % #loop)) + 1
+				local t = loop[(idx - 1) % #loop + 1]
+				if Vector3.new(t.X - bot.pos.X, 0, t.Z - bot.pos.Z).Magnitude < 8 then
+					role.group = idx % #loop
+				end
+				goal = t
+				speed = 0.85
+			end
+			local d = Vector3.new(goal.X - bot.pos.X, 0, goal.Z - bot.pos.Z)
+			local u = if d.Magnitude > 1 then d.Unit else Vector3.zero
+			speed *= math.clamp(d.Magnitude / 6, 0.25, 1)
+			bot.input.moveX, bot.input.moveZ = u.X * speed, u.Z * speed
+		else
+			local a = world.time * 0.5 + i * 1.7
+			bot.input.moveX, bot.input.moveZ = math.cos(a) * 0.6, math.sin(a) * 0.6
+		end
 	end
 end
 
@@ -721,11 +851,25 @@ local function sendSnapshot(stateTime: number)
 	for _, member in members do
 		snapshotRemote:FireClient(member.player, b)
 	end
+	for player in watchers do
+		if player.Parent then
+			snapshotRemote:FireClient(player, b)
+		end
+	end
 end
 
 -- One fixed tick of the pond. stateTime: the server time this state belongs to.
 function PondService.step(stateTime: number)
 	if not next(members) then
+		-- Build 57: nobody on the pond, but a pond 3v3 watches it: keep them current a few times a
+		-- second (so the last skater leaving vanishes for them too, not frozen outside the boards).
+		if next(watchers) then
+			snapshotTick += 1
+			if snapshotTick % 15 == 0 then
+				world.tick += 1
+				sendSnapshot(stateTime)
+			end
+		end
 		return
 	end
 	local outer = Sim.useLayout(L)
@@ -772,6 +916,10 @@ function PondService.step(stateTime: number)
 			if entry.kind == "Game" then
 				entry.resetAt = 0
 				placePuck(entry, entry.home)
+				local g = entry.owner and entry.owner.game
+				if g and g.puck == entry then
+					g.ringPrev = entry.home
+				end
 			else
 				placePuck(entry, homeOf(entry))
 			end
@@ -821,7 +969,7 @@ if RunService:IsStudio() then
 					for i, hit in g.hits do
 						hits[i] = if hit then "1" else "0"
 					end
-					line ..= ` game={g.station.id} hits={table.concat(hits)} gate={g.gate} shots={g.shots} best={round1(g.best)} clock={g.startedAt > 0}`
+					line ..= ` game={g.station.id} hits={table.concat(hits)} gate={g.gate} shots={g.shots} best={round1(g.best)} ring={g.ring} clock={g.startedAt > 0}`
 				end
 				table.insert(lines, line)
 			end
@@ -851,6 +999,7 @@ if RunService:IsStudio() then
 			local g = member and member.game
 			if member and g then
 				placePuck(g.puck, args[2])
+				g.ringPrev = args[2]
 				local w = g.puck.world
 				w.puck.pos = args[2]
 				w.puck.vel = args[3]
@@ -868,6 +1017,32 @@ if RunService:IsStudio() then
 				table.insert(bots, s)
 				table.insert(world.skaters, s)
 			end
+		elseif command == "stage" then
+			-- 6 on the open rink, 6 on the middle lake puck, one per mini game, 3 roamers.
+			local plan: { BotRole } = {}
+			for k = 1, 6 do
+				table.insert(plan, { kind = "game", group = 1, team = if k <= 3 then 1 else 2, phase = k * 2.1, home = PondLayout.OPEN_CENTER })
+			end
+			local lakeIndex = 3 -- pucks[3] is the middle lake puck (LAKE_PUCKS[2])
+			for k = 1, 6 do
+				table.insert(plan, { kind = "game", group = lakeIndex, team = if k <= 3 then 1 else 2, phase = k * 1.7, home = PondLayout.LAKE_PUCKS[2] })
+			end
+			for k, station in PondLayout.STATIONS do
+				table.insert(plan, { kind = "station", phase = k, home = station.pad })
+			end
+			for k = 1, 3 do
+				table.insert(plan, { kind = "roam", phase = k, home = PondLayout.SPAWN })
+			end
+			for _, role in plan do
+				local s = Sim.newSkater(40 + #bots, role.team or 1)
+				local outer = Sim.useLayout(L)
+				local at = role.home + Vector3.new(math.random(-8, 8), 0, math.random(-8, 8))
+				World.placeSkater(s, at)
+				Sim.useLayout(outer)
+				table.insert(bots, s)
+				table.insert(world.skaters, s)
+				botRoles[#bots] = role
+			end
 		elseif command == "clearBots" then
 			for _, s in bots do
 				local i = table.find(world.skaters, s)
@@ -876,6 +1051,7 @@ if RunService:IsStudio() then
 				end
 			end
 			table.clear(bots)
+			table.clear(botRoles)
 		end
 		return "ok"
 	end

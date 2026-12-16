@@ -289,8 +289,22 @@ function DailyRewards.close()
 	end
 	isOpen = false
 	layer.Visible = false
+	-- Build 52: let go of the controller's selection only if it was on this card, and before Main
+	-- puts it back on the menu (onOpenChanged). Clearing it afterwards left a returning player's
+	-- stick dead on the menu until LB / RB.
+	local sel = GuiService.SelectedObject
+	if sel and sel:IsDescendantOf(layer) then
+		GuiService.SelectedObject = nil
+	end
 	callbacks.onOpenChanged(false)
-	GuiService.SelectedObject = nil
+end
+
+-- Build 52: the open card and its claim button, for the menu's controller focus (nil when closed).
+function DailyRewards.focusLayer(): (GuiObject?, GuiObject?)
+	if not isOpen then
+		return nil, nil
+	end
+	return card, claimButton
 end
 
 function DailyRewards.isOpen(): boolean

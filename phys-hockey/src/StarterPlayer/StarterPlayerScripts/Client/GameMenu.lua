@@ -221,6 +221,36 @@ function GameMenu.open(leaveText: string?, extra: { text: string, run: () -> () 
 	end
 end
 
+-- Build 56 review: the choices follow the server while the menu is open. A player in line who is
+-- seated from it now gets LEAVE MATCH with the loss warning (before, the label and the missing
+-- warning stayed as they were when the menu opened, and LEAVE THE LINE forfeited a live match).
+-- If anything changes while the "Are you sure?" card is up, it goes back to the menu card.
+function GameMenu.update(leaveText: string?, extra: { text: string, run: () -> () }?, confirm: boolean?)
+	if not isOpen then
+		return
+	end
+	local text = leaveText or "LEAVE MATCH"
+	local extraText = if extra then extra.text else ""
+	local changed = leaveButton.Text ~= text or confirmLeave ~= (confirm == true)
+		or extraButton.Text ~= extraText or extraButton.Visible ~= (extra ~= nil)
+	confirmLeave = confirm == true
+	leaveButton.Text = text
+	extraRun = if extra then extra.run else nil
+	extraButton.Text = extraText
+	extraButton.Visible = extra ~= nil
+	if changed and confirmBody.Visible then
+		confirmRun = nil
+		confirmBody.Visible = false
+		body.Visible = true
+		title.Text = "MENU"
+		if UserInputService.GamepadEnabled then
+			GuiService.SelectedObject = resumeButton
+		end
+	elseif UserInputService.GamepadEnabled and not extraButton.Visible and GuiService.SelectedObject == extraButton then
+		GuiService.SelectedObject = resumeButton
+	end
+end
+
 -- Opens the menu straight onto the full Settings panel; BACK returns to the menu card.
 function GameMenu.openSettings()
 	GameMenu.open()

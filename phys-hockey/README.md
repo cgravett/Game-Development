@@ -2,7 +2,7 @@
 
 **A fast, physics-driven 3v3 hockey game for Roblox.** You control your skater and your stick separately: swing it, charge shots, lift the puck, pass, check, and dash. Every puck bounce comes from a custom physics simulation I wrote, not Roblox's built-in physics.
 
-> 🚧 **Work in progress:** Phys Hockey isn't published on Roblox yet, but it's close. A play link is coming soon.
+> ✅ **Out now on Roblox:** [play Phys Hockey](https://www.roblox.com/games/99968788977302/PhysHockey).
 
 ---
 
@@ -34,7 +34,7 @@
 ### Presentation
 - **TV-style goal replays** ([`Replay.lua`](src/StarterPlayer/StarterPlayerScripts/Client/Replay.lua)): a spotlight celebration, a slash-wipe transition, slow-motion broadcast and net-cam angles, and vote-to-skip.
 - **X-ray view** ([`Xray.lua`](src/StarterPlayer/StarterPlayerScripts/Client/Xray.lua)): when the puck or your stick is hidden behind a skater or the boards, the blocked part is drawn in yellow.
-- **Three rinks** (Arena, Night, and the Pond) plus a locker-room lobby, all built in code.
+- **Ten rinks** (Match Rink, Arena, Black Ice, Timberline, Frozen Lake, Moon Base, Candy Land, Tropical Beach, Volcano, and Neon Arcade), the open-world Pond, and a locker-room lobby, all built in code.
 - **An original cartoon skater** made from primitives, with a lean into turns and stick wind-up and follow-through animations.
 - **Keyboard and mouse, gamepad, and touch** controls, with on-screen prompts that name the buttons on the device you're using.
 
@@ -42,7 +42,8 @@
 - **Ranked ELO** from Bronze to Champion, with emblems drawn in code.
 - **50-tier Season Pass** with free and premium tracks.
 - **Daily challenges** and a **7-day login streak**.
-- **A shop of cosmetics bought with coins earned in-game**: hats, hair, faces, outfits, back items, and sticks (a plasma saber, a baguette, a spatula, and more).
+- **A cosmetics shop** (coins earned in-game, or Robux): hats, hair, faces, outfits, back items, goal sounds, rinks, and sticks (a plasma saber, a baguette, a Thunderbolt, and more), plus a one-time **Starter Pack** and coin packs.
+- **Badges** for milestones and feats (hat tricks, shutouts, overtime winners) and **redeem codes**.
 - **A Mystery Box** that shows its odds before you buy and follows Roblox's rules for paid random items.
 - **Global top-50 leaderboards**.
 - **Data saved safely** ([`ProfileManager.lua`](src/ServerScriptService/Data/ProfileManager.lua)): session-locked profiles, versioned save migrations, and protection against losing or duplicating data.
@@ -54,7 +55,7 @@
 
 ## Code layout
 
-The folders mirror the game's layout in Roblox Studio. About 46 scripts and 32,000 lines of Luau, most of it in `--!strict` typed mode.
+The folders mirror the game's layout in Roblox Studio. About 56 scripts and 43,000 lines of Luau, most of it in `--!strict` typed mode.
 
 ```
 src/

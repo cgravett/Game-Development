@@ -93,7 +93,7 @@ local function challengesView(data: { [string]: any }): any
 			claimed = current and type(c.claimed) == "table" and c.claimed[ch.id] == true,
 		})
 	end
-	return { week = week, resetsIn = Challenges.secondsLeft(t), resetsAt = os.time() + Challenges.secondsLeft(t), reward = Challenges.Reward, rewardUnit = if SeasonPass.current(os.time()) then "PASS XP" else "COINS", list = list }
+	return { week = week, resetsIn = Challenges.secondsLeft(t), resetsAt = os.time() + Challenges.secondsLeft(t), reward = Challenges.Reward, rewardUnit = if SeasonPass.current(os.time()) then "COINS + PASS XP" else "COINS", list = list }
 end
 
 -- A brand-new player (no tutorial, no matches) gets day 1 by finishing the tutorial.
@@ -118,6 +118,15 @@ local function loginView(data: { [string]: any }): any
 	}
 end
 
+-- Build 45: this week's and this month's points (0 once a new period has started).
+function PlayerData.periodView(data: any, t: number): { week: number, month: number }
+	local p = data.period or {}
+	return {
+		week = if p.week == Schema.weekOf(t) then p.wpts or 0 else 0,
+		month = if p.month == Schema.monthOf(t) then p.mpts or 0 else 0,
+	}
+end
+
 local function payload(entry: Entry): any
 	local data = entry.data
 	return {
@@ -137,6 +146,8 @@ local function payload(entry: Entry): any
 		stats = data.stats,
 		settings = data.settings,
 		tutorialDone = data.tutorialDone == true,
+		starterPack = data.starterPack == true, -- Build 64
+		period = PlayerData.periodView(data, now()),
 	}
 end
 
@@ -322,6 +333,25 @@ function PlayerData.init(remote: RemoteEvent, loaded: ((Player) -> ())?)
 	end)
 end
 
+-- Build 45 (BadgeService): the player's profile, read only (nil until loaded). Callers must not
+-- change it; changes go through the functions here.
+function PlayerData.peek(player: Player): { [string]: any }?
+	local entry = entries[player]
+	if not entry or entry.status == "loading" then
+		return nil
+	end
+	return entry.data
+end
+
+-- Build 45: this week's and this month's points (RankingService), or nil until loaded.
+function PlayerData.periodPoints(player: Player): { week: number, month: number }?
+	local entry = entries[player]
+	if not entry or entry.status == "loading" then
+		return nil
+	end
+	return PlayerData.periodView(entry.data, now())
+end
+
 function PlayerData.isLoaded(player: Player): boolean
 	local entry = entries[player]
 	return entry ~= nil and entry.status ~= "loading"
@@ -341,8 +371,21 @@ function PlayerData.look(player: Player): Catalog.Look
 	return Catalog.sanitizeLook(entry and entry.data.look)
 end
 
+-- Build 51: every coin change is reported to Analytics (economy events) through this logger.
+local coinLogger: ((Player, number, number, string, string) -> ())? = nil
+function PlayerData.setCoinLogger(fn: (Player, number, number, string, string) -> ())
+	coinLogger = fn
+end
+local function logCoins(player: Player, before: number, after: number, tx: string, sku: string)
+	local logger = coinLogger
+	if logger and after ~= before then
+		task.defer(logger, player, after - before, after, tx, sku)
+	end
+end
+
 -- Applies a synchronous change, pushes it, and schedules a save when it matters.
-local function change(player: Player, valuable: boolean, fn: (data: { [string]: any }) -> boolean): boolean
+-- tx/sku label any coin change for Analytics (default Gameplay).
+local function change(player: Player, valuable: boolean, fn: (data: { [string]: any }) -> boolean, tx: string?, sku: string?): boolean
 	local entry = entries[player]
 	if not entry or entry.status == "loading" then
 		return false
@@ -350,7 +393,10 @@ local function change(player: Player, valuable: boolean, fn: (data: { [string]: 
 	if entry.profile and entry.profile.State ~= "active" then
 		return false
 	end
-	if not fn(entry.data) then
+	local before = entry.data.coins or 0
+	local ok = fn(entry.data)
+	logCoins(player, before, entry.data.coins or 0, tx or "Gameplay", sku or "Gameplay")
+	if not ok then
 		return false
 	end
 	PlayerData.push(player)
@@ -358,6 +404,21 @@ local function change(player: Player, valuable: boolean, fn: (data: { [string]: 
 		saveSoon(player)
 	end
 	return true
+end
+
+-- Build 45: sets a badge's ledger state ("earned" or "done"); "done" is never undone.
+function PlayerData.markBadge(player: Player, key: string, state: string): boolean
+	return change(player, state == "done", function(data)
+		if type(data.badges) ~= "table" then
+			data.badges = {}
+		end
+		local was = data.badges[key]
+		if was == "done" or was == state then
+			return false
+		end
+		data.badges[key] = state
+		return true
+	end)
 end
 
 -- Returns ok plus a short reason for the client toast.
@@ -382,7 +443,7 @@ function PlayerData.buy(player: Player, id: any): (boolean, string)
 		data.owned[item.id] = true
 		data.look[item.kind] = item.id -- wear it straight away
 		return true
-	end)
+	end, "Shop", item.id)
 	return ok, if ok then `Bought {item.name}!` else reason
 end
 
@@ -422,7 +483,9 @@ function PlayerData.grantBox(player: Player, purchaseId: string, productId: numb
 		data.owned[won] = true
 	else
 		coins = Config.Box.CompensationCoins
+		local before = data.coins
 		data.coins = math.min(MAX_COINS, data.coins + coins)
+		logCoins(player, before, data.coins, "IAP", "MysteryBox")
 	end
 	table.insert(data.receipts, { id = purchaseId, product = productId, item = won or "", robux = robux, t = os.time() })
 	while #data.receipts > Schema.MAX_RECEIPTS do
@@ -460,13 +523,130 @@ function PlayerData.grantCoins(player: Player, purchaseId: string, productId: nu
 			return if saveWithRetries(player, false, 2) then "granted" else "retry"
 		end
 	end
+	local before = data.coins
 	data.coins = math.min(MAX_COINS, data.coins + coins)
+	logCoins(player, before, data.coins, "IAP", "CoinPack")
 	table.insert(data.receipts, { id = purchaseId, product = productId, item = `coins:{coins}`, robux = robux, t = os.time() })
 	while #data.receipts > Schema.MAX_RECEIPTS do
 		table.remove(data.receipts, 1)
 	end
 	PlayerData.push(player)
 	return if saveWithRetries(player, false, 3) then "granted" else "retry"
+end
+
+-- Build 64: may this player be offered the Starter Pack? Once per player, ever: never after the
+-- flag or a receipt for its product (a second line of defence for a save an older server cleaned),
+-- only on a real (saved) profile, and never past MAX_COINS. Checked before the prompt opens.
+function PlayerData.canBuyStarter(player: Player): (boolean, string)
+	local entry = entries[player]
+	if not entry or entry.status ~= "ready" then
+		return false, "Your data hasn't loaded, so you can't buy this right now."
+	end
+	local data = entry.data
+	if data.starterPack == true then
+		return false, "You already have the Starter Pack."
+	end
+	for _, r in data.receipts do
+		if r.product == Config.StarterPack.ProductId then
+			return false, "You already have the Starter Pack."
+		end
+	end
+	if data.coins + Config.StarterPack.Coins > MAX_COINS then
+		return false, "You have too many coins to buy this right now."
+	end
+	return true, ""
+end
+
+-- Build 64: one Starter Pack receipt (StoreService.ProcessReceipt). Same rules as grantItem: the
+-- coins, the items (worn straight away), the flag and the receipt go into the profile together,
+-- once per PurchaseId, and "granted" comes back only after that profile has saved. Never refused
+-- here (the player has paid): an item they already own pays its coin price instead. Returns the
+-- result, the items given and the coins paid back for owned ones.
+function PlayerData.grantStarter(player: Player, purchaseId: string, productId: number, robux: number): (string, { string }, number)
+	local entry = entries[player]
+	if not entry or entry.status ~= "ready" or not entry.profile or entry.profile.State ~= "active" then
+		return "retry", {}, 0
+	end
+	local data = entry.data
+	for _, r in data.receipts do
+		if r.id == purchaseId then
+			return if saveWithRetries(player, false, 2) then "granted" else "retry", {}, 0
+		end
+	end
+	local given: { string } = {}
+	local refund = 0
+	for _, id in Config.StarterPack.Items do
+		local item = Catalog.ById[id]
+		if item and not data.owned[id] then
+			data.owned[id] = true
+			data.look[item.kind] = id
+			table.insert(given, id)
+		elseif item then
+			refund += item.price
+		end
+	end
+	local before = data.coins
+	data.coins = math.min(MAX_COINS, data.coins + Config.StarterPack.Coins + refund)
+	logCoins(player, before, data.coins, "IAP", "StarterPack")
+	data.starterPack = true
+	table.insert(data.receipts, { id = purchaseId, product = productId, item = "starterpack", robux = robux, t = os.time() })
+	while #data.receipts > Schema.MAX_RECEIPTS do
+		table.remove(data.receipts, 1)
+	end
+	PlayerData.push(player)
+	return if saveWithRetries(player, false, 3) then "granted" else "retry", given, refund
+end
+
+-- Build 43: may this player be offered an item for Robux? Only a shop item they don't own yet, on
+-- a real (saved) profile. Checked before the prompt opens (never at receipt time).
+function PlayerData.canBuyItem(player: Player, id: string): (boolean, string)
+	local entry = entries[player]
+	if not entry or entry.status ~= "ready" then
+		return false, "Your data hasn't loaded, so you can't buy this right now."
+	end
+	local item = Catalog.ById[id]
+	if not item or not Catalog.inShop(item) then
+		return false, "Not for sale"
+	end
+	if entry.data.owned[id] then
+		return false, "Already owned"
+	end
+	return true, ""
+end
+
+-- Build 43: one item receipt (StoreService.ProcessReceipt). Same rules as grantCoins: the item
+-- (worn straight away) and the receipt go into the profile together, once per PurchaseId, and
+-- "granted" comes back only after that profile has saved. Never refused here (the player has
+-- paid): if they already own it by now (bought with coins while the prompt was open), they get
+-- the item's coin price instead. Returns the result and the coins paid back (0 normally).
+function PlayerData.grantItem(player: Player, purchaseId: string, productId: number, id: string, robux: number): (string, number)
+	local entry = entries[player]
+	if not entry or entry.status ~= "ready" or not entry.profile or entry.profile.State ~= "active" then
+		return "retry", 0
+	end
+	local data = entry.data
+	for _, r in data.receipts do
+		if r.id == purchaseId then
+			return if saveWithRetries(player, false, 2) then "granted" else "retry", 0
+		end
+	end
+	local item = Catalog.ById[id]
+	local refund = 0
+	if item and not data.owned[id] then
+		data.owned[id] = true
+		data.look[item.kind] = id -- wear it straight away
+	else
+		refund = if item then item.price else 0
+		local before = data.coins
+		data.coins = math.min(MAX_COINS, data.coins + refund)
+		logCoins(player, before, data.coins, "IAP", "ItemRefund")
+	end
+	table.insert(data.receipts, { id = purchaseId, product = productId, item = id, robux = robux, t = os.time() })
+	while #data.receipts > Schema.MAX_RECEIPTS do
+		table.remove(data.receipts, 1)
+	end
+	PlayerData.push(player)
+	return if saveWithRetries(player, false, 3) then "granted" else "retry", refund
 end
 
 -- The first-time tutorial reward: the reward stick (worn straight away) and coins, paid once per
@@ -492,7 +672,7 @@ function PlayerData.finishTutorial(player: Player): (boolean, number)
 			data.login = { day = today, streak = 1 }
 		end
 		return true
-	end)
+	end, "Onboarding", "Tutorial")
 	return ok, if ok then coins else 0
 end
 
@@ -518,7 +698,7 @@ function PlayerData.claimLogin(player: Player): (boolean, number, number, string
 		data.login = { day = today, streak = state.streak + 1 }
 		paid, slot = coins, state.slot
 		return true
-	end)
+	end, "TimedReward", "DailyLogin")
 	return paid > 0, paid, slot, reason
 end
 
@@ -614,7 +794,7 @@ function PlayerData.addSeasonXp(player: Player, amount: number): (number, number
 		after = SeasonPass.tierFor(season, s.xp)
 		payOut(data, season)
 		return true
-	end)
+	end, "Gameplay", "SeasonPass")
 	if not ok then
 		return 0, 0, 0
 	end
@@ -624,6 +804,37 @@ end
 -- Premium for a season, once the server has confirmed the game pass is owned. Idempotent:
 -- calling it again only pays out anything still owed. Works after the season ended too (a
 -- purchase at the boundary still pays out everything reached).
+-- Build 60: skip to the next tier for SeasonPass.SkipTierCoins. Only while a season runs and a
+-- tier is left. The coins, the XP (exactly the next tier's XP) and that tier's rewards change
+-- together with no yield in between, so a double tap can't pay twice or skip for free.
+function PlayerData.skipTier(player: Player): (boolean, string)
+	local season = SeasonPass.current(os.time())
+	if not season then
+		return false, "The season pass isn't running right now."
+	end
+	local cost = SeasonPass.SkipTierCoins
+	local reason = "Not enough coins"
+	local reachedNow = 0
+	local ok = change(player, true, function(data)
+		local s = seasonState(data, season.id)
+		local reached = SeasonPass.tierFor(season, s.xp)
+		local nextTier = season.tiers[reached + 1]
+		if not nextTier then
+			reason = "You've reached every tier!"
+			return false
+		end
+		if data.coins < cost then
+			return false
+		end
+		data.coins -= cost
+		s.xp = math.max(s.xp, nextTier.xp)
+		reachedNow = SeasonPass.tierFor(season, s.xp)
+		payOut(data, season)
+		return true
+	end, "Shop", "SkipTier")
+	return ok, if ok then `Tier {reachedNow} reached!` else reason
+end
+
 function PlayerData.setSeasonPremium(player: Player, seasonId: string): boolean
 	local season = SeasonPass.ById[seasonId]
 	if not season then
@@ -635,18 +846,49 @@ function PlayerData.setSeasonPremium(player: Player, seasonId: string): boolean
 		s.premium = true
 		local granted = payOut(data, season)
 		return not was or granted > 0
-	end)
+	end, "Gameplay", "SeasonPremium")
+end
+
+-- Build 46: a code's reward (Systems/CodeService has already matched the code). All or nothing:
+-- the code is marked used in the same change that pays its coins and season premium, and the
+-- profile is saved soon after. Returns "ok", "used" or "busy" (profile not ready).
+function PlayerData.redeemCode(player: Player, code: string, coins: number, premiumSeason: string?): string
+	local entry = entries[player]
+	if not entry or entry.status == "loading" then
+		return "busy"
+	end
+	if type(entry.data.codes) == "table" and entry.data.codes[code] ~= nil then
+		return "used"
+	end
+	local season = premiumSeason and SeasonPass.ById[premiumSeason]
+	local ok = change(player, true, function(data)
+		if type(data.codes) ~= "table" then
+			data.codes = {}
+		end
+		if data.codes[code] ~= nil then
+			return false
+		end
+		data.codes[code] = os.time()
+		data.coins = math.min(MAX_COINS, data.coins + math.max(0, math.floor(coins)))
+		if season then
+			local s = seasonState(data, season.id)
+			s.premium = true
+			payOut(data, season)
+		end
+		return true
+	end, "Gameplay", "Code")
+	return if ok then "ok" else "busy"
 end
 
 -- Build 32: one challenge's reward, inside a change: Challenges.Reward pass XP into the running
 -- season (paying any tiers it reaches), else that many coins. Returns the amount and its unit.
 local function payChallenge(data: { [string]: any }): (number, string)
 	local season = SeasonPass.current(os.time())
+	-- Build 45: always Challenges.Reward coins, plus PassXP pass XP while a season runs.
 	if season then
 		local s = seasonState(data, season.id)
-		s.xp += Challenges.Reward
+		s.xp += Challenges.PassXP
 		payOut(data, season)
-		return Challenges.Reward, "PASS XP"
 	end
 	data.coins = math.min(MAX_COINS, data.coins + Challenges.Reward)
 	return Challenges.Reward, "COINS"
@@ -695,7 +937,7 @@ function PlayerData.claimChallenge(player: Player, id: any): (boolean, number, s
 		c.claimed[id] = true
 		amount, unit = payChallenge(data)
 		return true
-	end)
+	end, "Gameplay", "Challenge")
 	return amount > 0, amount, unit
 end
 
@@ -721,12 +963,15 @@ function PlayerData.settleSeasons(player: Player)
 			end
 		end
 		return granted > 0
-	end)
+	end, "Gameplay", "SeasonSettle")
 end
 
--- late: joined after the match was under way (a loss then doesn't count against them).
+-- late: a loss doesn't count against them (Build 53: a protected late joiner, LateJoin).
 -- full: counts toward the level (joined before the halfway point).
-export type MatchLine = { won: boolean, lost: boolean, goals: number, assists: number, shots: number, saves: number, points: number, late: boolean?, full: boolean? }
+-- counted (Build 53): false when a forfeit already recorded this match for them (they left, took
+-- the loss, and came back): no match, win, loss, rank change or level game is recorded again.
+-- Their goals, points and score coins since coming back still count.
+export type MatchLine = { won: boolean, lost: boolean, goals: number, assists: number, shots: number, saves: number, points: number, late: boolean?, full: boolean?, counted: boolean?, ranked: boolean? }
 export type MatchResult = { eloBefore: number, eloAfter: number, challengesDone: { string }, challengeCoins: number, challengeXp: number, scoreCoins: number, firstGame: { string }? }
 
 -- Daily challenges: adds a finished match to today's progress and marks the ones it completes
@@ -739,8 +984,8 @@ local function progressChallenges(data: { [string]: any }, line: MatchLine, resu
 	local c = data.challenges
 	c.claimed = if type(c.claimed) == "table" then c.claimed else {}
 	local amounts = {
-		matches = 1,
-		wins = if line.won then 1 else 0,
+		matches = if line.counted == false then 0 else 1,
+		wins = if line.won and line.counted ~= false then 1 else 0,
 		goals = line.goals,
 		assists = line.assists,
 		saves = line.saves,
@@ -767,19 +1012,37 @@ function PlayerData.grantMatch(player: Player, line: MatchLine): (number, number
 	local coins = 0
 	-- Build 35: half the match score in coins (SeasonPass.matchCoins).
 	local scoreCoins = SeasonPass.matchCoins(line.points)
-	local games = if line.full == false then 0 else 1
-	local lossCounts = line.lost and not line.late
+	local counted = line.counted ~= false
+	local games = if line.full == false or not counted then 0 else 1
+	local won = counted and line.won
+	local lossCounts = counted and line.lost and not line.late
 	local leveled = false
 	change(player, true, function(data)
 		local s = data.stats
-		s.matches += 1
-		s.wins += if line.won then 1 else 0
+		s.matches += if counted then 1 else 0
+		s.wins += if won then 1 else 0
 		s.losses += if lossCounts then 1 else 0
 		s.goals += line.goals
 		s.assists += line.assists
 		s.shots += line.shots
 		s.saves += line.saves
 		s.points += line.points
+		-- Build 45: the week's and month's points (WEEK / MONTH leaderboards).
+		local t = now()
+		local p = data.period
+		if type(p) ~= "table" then
+			p = { week = -1, wpts = 0, month = -1, mpts = 0 }
+			data.period = p
+		end
+		local week, month = Schema.weekOf(t), Schema.monthOf(t)
+		if p.week ~= week then
+			p.week, p.wpts = week, 0
+		end
+		if p.month ~= month then
+			p.month, p.mpts = month, 0
+		end
+		p.wpts += line.points
+		p.mpts += line.points
 		if scoreCoins > 0 then
 			local before = data.coins
 			data.coins = math.min(MAX_COINS, data.coins + scoreCoins)
@@ -795,7 +1058,9 @@ function PlayerData.grantMatch(player: Player, line: MatchLine): (number, number
 		end
 		local elo = data.elo or Rank.START
 		result.eloBefore = elo
-		data.elo = Rank.after(elo, line.won, lossCounts)
+		-- Build 56: only a ranked match moves ELO; a pond game (casual pickup) never does. It has
+		-- to say so (ranked = true): a caller that doesn't leaves ELO alone.
+		data.elo = if counted and line.ranked == true then Rank.after(elo, won, lossCounts) else elo
 		result.eloAfter = data.elo
 		progressChallenges(data, line, result)
 		-- Build 40: the first whole match gives the Nova set, worn straight away. Owning the
@@ -813,7 +1078,7 @@ function PlayerData.grantMatch(player: Player, line: MatchLine): (number, number
 			result.firstGame = table.clone(set)
 		end
 		return true
-	end)
+	end, "Gameplay", "Match")
 	return coins, games, leveled, result
 end
 
@@ -822,14 +1087,16 @@ end
 -- challenge progress. Build 41: the pass XP their score had earned so far is kept (points: the
 -- server's own score for the match, SeasonPass.matchXp), in the same save as the loss. A late
 -- joiner (countLoss false) keeps the XP and takes no loss. Returns the ELO before and after
--- (equal if nothing changed) and the pass XP added.
-function PlayerData.recordForfeit(player: Player, points: number?, countLoss: boolean?): (number, number, number)
+-- (equal if nothing changed), the pass XP added, and (Build 53) whether the loss was saved.
+-- Build 56: ranked (it must be true) says the match was a ranked one; leaving a pond game is a
+-- lost game in the stats but never costs ELO.
+function PlayerData.recordForfeit(player: Player, points: number?, countLoss: boolean?, ranked: boolean?): (number, number, number, boolean)
 	local before, after, xp = 0, 0, 0
 	local season = SeasonPass.current(os.time())
 	local earned = if season then SeasonPass.matchXp(points or 0) else 0
 	local loss = countLoss ~= false
 	if not loss and earned <= 0 then
-		return 0, 0, 0
+		return 0, 0, 0, false
 	end
 	local ok = change(player, true, function(data)
 		if loss then
@@ -837,7 +1104,7 @@ function PlayerData.recordForfeit(player: Player, points: number?, countLoss: bo
 			data.stats.losses += 1
 			local elo = data.elo or Rank.START
 			before = elo
-			data.elo = Rank.after(elo, false, true)
+			data.elo = if ranked == true then Rank.after(elo, false, true) else elo
 			after = data.elo
 		end
 		if season and earned > 0 then
@@ -847,11 +1114,11 @@ function PlayerData.recordForfeit(player: Player, points: number?, countLoss: bo
 			xp = earned
 		end
 		return true
-	end)
+	end, "Gameplay", "Forfeit")
 	if not ok then
-		return 0, 0, 0
+		return 0, 0, 0, false
 	end
-	return before, after, xp
+	return before, after, xp, loss
 end
 
 return PlayerData

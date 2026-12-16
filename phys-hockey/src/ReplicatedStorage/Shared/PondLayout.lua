@@ -128,11 +128,24 @@ export type Station = {
 	blurb: string,
 	pad: Vector3, -- the start ring
 	spot: Vector3, -- where the game's puck is placed
-	net: number,
+	net: number, -- 0: no net (RING RUN)
 	area: Vector3, -- leave this far from it (AREA_RADIUS) and the game ends
 }
 PondLayout.PAD_RADIUS = 5
 PondLayout.AREA_RADIUS = 75
+
+-- Build 55: RING RUN, on the open ice west of the big rink. Six rings, zig-zagging north; get the
+-- puck into each in order, carried or passed. A ring counts when the puck's path on the ice
+-- passes within RING_RADIUS of its centre (a lifted puck sails over it).
+PondLayout.RING_RADIUS = 3.6
+PondLayout.RINGS = {
+	Vector2.new(-140, -26),
+	Vector2.new(-162, -8),
+	Vector2.new(-138, 10),
+	Vector2.new(-162, 28),
+	Vector2.new(-138, 46),
+	Vector2.new(-158, 64),
+}
 
 PondLayout.STATIONS = {
 	{
@@ -161,6 +174,15 @@ PondLayout.STATIONS = {
 		spot = Vector3.new(92, 0, -158),
 		net = 5,
 		area = Vector3.new(92, 0, -158),
+	},
+	{
+		id = "Rings",
+		title = "RING RUN",
+		blurb = "Get the puck into each glowing ring in order. Carry it or pass it in!",
+		pad = Vector3.new(-150, 0, -48),
+		spot = Vector3.new(-150, 0, -38),
+		net = 0,
+		area = Vector3.new(-150, 0, 10),
 	},
 } :: { Station }
 

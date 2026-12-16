@@ -1981,7 +1981,9 @@ local function buildPondWorld(parent: Instance, theme: Theme, penguins: { Pengui
 	for _, station in PondLayout.STATIONS do
 		local n = L.nets[station.net]
 		local stationFolder = folder(games, station.id)
-		buildGoal(stationFolder, n.side, Vector3.new(n.x - n.side * GOAL.X, 0, n.z), `{station.id}Goal`)
+		if n then
+			buildGoal(stationFolder, n.side, Vector3.new(n.x - n.side * GOAL.X, 0, n.z), `{station.id}Goal`)
+		end
 		standRing(stationFolder, station.pad, PondLayout.PAD_RADIUS, NEON_CYAN, theme.ice)
 		floatSign(stationFolder, station.pad, station.title, station.blurb, NEON_CYAN, `Record_{station.id}`)
 		-- A painted spot where the game's puck appears.
@@ -2003,6 +2005,31 @@ local function buildPondWorld(parent: Instance, theme: Theme, penguins: { Pengui
 			end
 			-- Start line.
 			part(stationFolder, "StartLine", Vector3.new(0.6, 0.03, 26), CFrame.new(PondLayout.SLALOM_START_X, 0.03, station.pad.Z), Color3.fromRGB(226, 52, 60))
+		elseif station.id == "Rings" then
+			-- Build 55: RING RUN. Each ring is a flat neon band on the ice (Client/Pond colours the
+			-- next one gold and the ones made green) with its number floating over it. Decoration
+			-- only: the server counts the puck's path, nothing here collides.
+			local radius = PondLayout.RING_RADIUS
+			for i, r in PondLayout.RINGS do
+				local at = Vector3.new(r.X, 0, r.Y)
+				disc(stationFolder, `RunRing{i}`, radius * 2 + 0.8, 0.06, CFrame.new(at + Vector3.new(0, 0.05, 0)), NEON_CYAN, Enum.Material.Neon)
+				disc(stationFolder, "RunRingInner", radius * 2 - 0.4, 0.07, CFrame.new(at + Vector3.new(0, 0.055, 0)), theme.ice:Lerp(NEON_CYAN, 0.08), Enum.Material.SmoothPlastic)
+				local anchor = part(stationFolder, "RingNumber", Vector3.new(0.2, 0.2, 0.2), CFrame.new(at + Vector3.new(0, 6, 0)), NEON_CYAN, nil, 1)
+				local gui = Instance.new("BillboardGui")
+				gui.Size = UDim2.fromOffset(44, 44)
+				gui.LightInfluence = 0
+				gui.MaxDistance = 120
+				gui.Parent = anchor
+				local label = Instance.new("TextLabel")
+				label.BackgroundTransparency = 1
+				label.Size = UDim2.fromScale(1, 1)
+				label.FontFace = gameFont(Enum.Font.FredokaOne)
+				label.Text = tostring(i)
+				label.TextScaled = true
+				label.TextColor3 = Color3.fromRGB(235, 240, 248)
+				label.TextStrokeTransparency = 0.2
+				label.Parent = gui
+			end
 		end
 	end
 	task.wait()
@@ -3679,7 +3706,9 @@ function ArenaBuilder.buildLobby(): Lobby
 	local camPos = standPos + Vector3.new(0, 6.8, 21)
 	-- With a right-side panel open, slide the view so the skater sits left of centre.
 	local panelFocus = focus + Vector3.new(6.5, 0, 0)
-	local panelCamPos = camPos + Vector3.new(6.5, 0, 0)
+	-- Build 45: a little closer (84% of the distance) so the skater reads clearer next to the
+	-- bigger locker; the slide grows with it, keeping the skater left of the panel.
+	local panelCamPos = panelFocus + (camPos - focus) * 0.84
 	-- Build 36: CAREER STATS zooms in close, a little low and from the right, with the skater
 	-- filling the left third and the stats panel on the right.
 	local statsFocus = standPos + Vector3.new(3.6, 3.6, 0)

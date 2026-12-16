@@ -73,7 +73,29 @@ function Schema.newProfile(): { [string]: any }
 		-- robux, t }. Kept in this same document as what they granted, so one save records both
 		-- (a receipt delivered twice grants once). Also the purchase log for support.
 		receipts = {},
+		-- Build 45: Roblox badges (Systems/BadgeService). Key -> "earned" (qualified, the award
+		-- not yet confirmed) or "done" (Roblox confirmed it; never awarded again). The ledger is
+		-- the truth, the badges are its mirror (vault "Badges and Achievement Design").
+		badges = {},
+		-- Build 45: points this week and this month, for the WEEK and MONTH leaderboards.
+		-- week / month are the period they count (Schema.weekOf / monthOf); a new period starts at 0.
+		period = { week = -1, wpts = 0, month = -1, mpts = 0 },
+		-- Build 46: redeemed codes (Systems/CodeService), code -> UTC time redeemed. Each code
+		-- works once per player; the reward and this mark are saved in the same change.
+		codes = {},
+		-- Build 64: the one-time Starter Pack was bought (its grant and receipt are in this save).
+		starterPack = false,
 	}
+end
+
+-- Build 45: the leaderboard periods. A week runs Monday 00:00 to Monday 00:00 UTC; a month is
+-- year * 12 + month (UTC).
+function Schema.weekOf(t: number): number
+	return math.floor((t - 4 * 86400) / (7 * 86400))
+end
+function Schema.monthOf(t: number): number
+	local d = os.date("!*t", t) :: any
+	return d.year * 12 + (d.month - 1)
 end
 
 -- Daily challenge progress, cleaned. legacy: a save from before version 7, whose done
@@ -192,6 +214,8 @@ function Schema.migrate(data: any): { [string]: any }
 	fresh.challenges = Schema.cleanChallenges(data.challenges, v < 7)
 	-- Version 3 saves have no tutorial flag: not done yet (anyone can still earn the reward).
 	fresh.tutorialDone = data.tutorialDone == true
+	-- Build 64: saves from before the Starter Pack haven't bought it.
+	fresh.starterPack = data.starterPack == true
 	-- Version 4 saves have no login streak: day 1 is next.
 	if type(data.login) == "table" then
 		local day = tonumber(data.login.day)
@@ -202,6 +226,30 @@ function Schema.migrate(data: any): { [string]: any }
 	end
 	-- Version 7 saves have no purchases yet.
 	fresh.receipts = Schema.cleanReceipts(data.receipts)
+	-- Build 45: saves from before badges and period points simply start empty.
+	if type(data.badges) == "table" then
+		for key, state in data.badges do
+			if type(key) == "string" and #key <= 24 and (state == "earned" or state == "done") then
+				fresh.badges[key] = state
+			end
+		end
+	end
+	if type(data.codes) == "table" then
+		for code, t in data.codes do
+			if type(code) == "string" and #code <= 24 and type(t) == "number" then
+				fresh.codes[code] = t
+			end
+		end
+	end
+	if type(data.period) == "table" then
+		local week, month = tonumber(data.period.week), tonumber(data.period.month)
+		fresh.period = {
+			week = if week and week == math.floor(week) then week else -1,
+			wpts = num(data.period.wpts, 0),
+			month = if month and month == math.floor(month) then month else -1,
+			mpts = num(data.period.mpts, 0),
+		}
+	end
 	fresh.v = Schema.VERSION
 	return fresh
 end

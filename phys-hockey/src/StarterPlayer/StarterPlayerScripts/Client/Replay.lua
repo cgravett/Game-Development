@@ -21,6 +21,7 @@ local UserInputService = game:GetService("UserInputService")
 local Shared = ReplicatedStorage:WaitForChild("Shared")
 local Config = require(Shared:WaitForChild("GameConfig"))
 local Protocol = require(Shared:WaitForChild("Protocol"))
+local Prefs = require(script.Parent:WaitForChild("Prefs"))
 
 local Replay = {}
 
@@ -130,17 +131,17 @@ local bugStroke: UIStroke
 -- word that shake apart from it (an RGB split). Re-struck every few hundredths of a second.
 local VOLT = Color3.fromRGB(110, 190, 255)
 local VOLT_DEEP = Color3.fromRGB(12, 40, 110)
-local BOLTS, BOLT_SEGS, SPARKS = 16, 12, 40
+local BOLTS, BOLT_SEGS, SPARKS = 14, 16, 40 -- Build 45: 16 segments (midpoint displacement), 14 bolts
 local CYAN = Color3.fromRGB(60, 230, 255)
-local MAGENTA = Color3.fromRGB(255, 70, 200)
-local VIOLET = Color3.fromRGB(170, 120, 255)
-local TINTS = { VOLT, CYAN, MAGENTA, VIOLET }
+-- Build 45: one cold electric palette (the random magenta / violet bolts looked cheap).
+local TINTS = { VOLT, CYAN, Color3.fromRGB(175, 215, 255) }
 local boltTint: { Color3 } = {}
 -- An electric glow round the screen edges that pulses and flares with the lightning.
 local edges: { Frame } = {}
 local jolt = Vector2.zero -- screen shake applied to the wipe panels
 local boltCore: { { Frame } } = {}
 local boltGlow: { { Frame } } = {}
+local boltHalo: { { Frame } } = {} -- Build 45: a wide soft outer glow
 local boltPoints: { { Vector2 } } = {}
 local boltRoll = -1
 local sparks: { Frame } = {}
@@ -152,6 +153,61 @@ local textShine: UIGradient
 local crackleUntil = 0
 local nextCrackle = 0
 local rng = Random.new()
+
+-- Build 45: detail on the wipe panels (drawDetail moves it): motion streaks along the seam, a
+-- glow on each seam edge and a sheen that sweeps across them.
+local STREAKS = 9
+local detail = {
+	glow = {} :: { Frame },
+	sheen = {} :: { UIGradient },
+	streaks = { {}, {} } :: { { Frame } },
+	streakX = {} :: { number },
+	streakV = {} :: { number },
+	streakL = {} :: { number },
+	streakD = {} :: { number },
+	streakW = {} :: { number },
+}
+
+-- Build 44: replay juice. The moment the puck crosses the line the picture all but stops (a
+-- hit-stop), flashes, shakes and punches in; a GOAL! stamp slams down with the shot speed under
+-- it and rays burst out from the puck. The puck leaves a team-coloured streak, speed lines rush
+-- past on the broadcast shot while the puck is flying, a SLOW-MO chip blinks on the net cam,
+-- the net cam pushes in on a Dutch tilt, and the whole picture is graded punchier and
+-- vignetted while the replay draws. Everything is built once and pooled. The shake follows the
+-- Shake setting (finite envelopes that end at exactly 0, translation and roll only); Reduce
+-- particles and Low graphics drop the lines, rays and blur. One owner for these screen effects:
+-- this module (vault: "Camera Shake and Camera FX", "Screen Damage Effects - Hit Flash,
+-- Low-Health Vignette and Blur", "Hit Reactions Stagger and Hit-Stop", "Beams and Trails").
+local HIT_STOP = 0.32 -- real seconds the replay all but freezes on the goal
+local HIT_RATE = 0.06
+local AFTER_RATE = 0.7 -- after the freeze the finish runs a little quicker, so the whole timeline still fits in GoalFreeze
+local LINES, RAYS = 14, 18
+local juice = {
+	hitAt = 0,
+	shake = true,
+	calm = false,
+	color = Color3.new(1, 1, 1),
+	puck = Vector3.zero,
+	speed = 0,
+	lineDir = 1,
+	trailArmed = 0,
+	grade = nil :: ColorCorrectionEffect?,
+	blur = nil :: BlurEffect?,
+	vignette = {} :: { Frame },
+	lines = {} :: { Frame },
+	lineX = {} :: { number },
+	lineY = {} :: { number },
+	lineV = {} :: { number },
+	rays = {} :: { Frame },
+	raySeed = 0,
+	stamp = nil :: TextLabel?,
+	stampInk = nil :: UIStroke?,
+	stampScale = nil :: UIScale?,
+	stampSub = nil :: TextLabel?,
+	slowChip = nil :: Frame?,
+	trail = nil :: Part?,
+	trailFx = nil :: Trail?,
+}
 
 -- The game's display face (Ui.SportItalic): the clock, the score bug and the menus use it.
 local SPORT = Font.fromName("Sarpanch", Enum.FontWeight.Heavy, Enum.FontStyle.Italic)
@@ -303,6 +359,62 @@ local function build(playerGui: Instance)
 	end
 	panelA, stripeA = panel("PanelA")
 	panelB, stripeB = panel("PanelB")
+	-- Build 45: panel detail (drawDetail moves it). A's seam is its bottom edge, B's its top.
+	for side, p in { panelA, panelB } do
+		local glow = frame(p, "SeamGlow", VOLT:Lerp(WHITE, 0.55))
+		glow.AnchorPoint = if side == 1 then Vector2.new(0, 1) else Vector2.new(0, 0)
+		glow.Position = if side == 1 then UDim2.fromScale(0, 1) else UDim2.fromScale(0, 0)
+		glow.BackgroundTransparency = 1
+		glow.ZIndex = 6
+		local gg = Instance.new("UIGradient")
+		gg.Rotation = if side == 1 then -90 else 90
+		gg.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0),
+			NumberSequenceKeypoint.new(0.4, 0.6),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		gg.Parent = glow
+		detail.glow[side] = glow
+		local sheen = frame(p, "Sheen", WHITE)
+		sheen.Size = UDim2.fromScale(1, 1)
+		sheen.BackgroundTransparency = 0.55
+		sheen.ZIndex = 6
+		local sg = Instance.new("UIGradient")
+		sg.Rotation = 70
+		sg.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.47, 1),
+			NumberSequenceKeypoint.new(0.5, 0.25),
+			NumberSequenceKeypoint.new(0.53, 1),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		sg.Offset = Vector2.new(-1, 0)
+		sg.Parent = sheen
+		detail.sheen[side] = sg
+		local list = {}
+		for i = 1, STREAKS do
+			local st = frame(p, "Streak", WHITE)
+			st.AnchorPoint = if side == 1 then Vector2.new(0.5, 1) else Vector2.new(0.5, 0)
+			st.ZIndex = 6
+			local ends = Instance.new("UIGradient")
+			ends.Transparency = NumberSequence.new({
+				NumberSequenceKeypoint.new(0, 1),
+				NumberSequenceKeypoint.new(0.2, 0),
+				NumberSequenceKeypoint.new(0.8, 0),
+				NumberSequenceKeypoint.new(1, 1),
+			})
+			ends.Parent = st
+			list[i] = st
+		end
+		detail.streaks[side] = list
+	end
+	for i = 1, STREAKS do
+		detail.streakX[i] = rng:NextNumber()
+		detail.streakV[i] = rng:NextNumber(0.5, 1.4)
+		detail.streakL[i] = rng:NextNumber(0.12, 0.4)
+		detail.streakD[i] = rng:NextNumber(0.03, 0.3)
+		detail.streakW[i] = rng:NextInteger(2, 5)
+	end
 	-- A dark accent line inside each white stripe.
 	for _, s in { stripeA, stripeB } do
 		local line = frame(s, "Line", INK)
@@ -328,8 +440,12 @@ local function build(playerGui: Instance)
 
 	-- Lightning bolts sit over the panels and under the word.
 	for b = 1, BOLTS do
-		boltCore[b], boltGlow[b], boltPoints[b] = {}, {}, {}
+		boltCore[b], boltGlow[b], boltHalo[b], boltPoints[b] = {}, {}, {}, {}
 		for k = 1, BOLT_SEGS do
+			local h = frame(gui, "BoltHalo", VOLT)
+			h.AnchorPoint = Vector2.new(0.5, 0.5)
+			h.ZIndex = 7
+			h.Visible = false
 			local g = frame(gui, "BoltGlow", VOLT)
 			g.AnchorPoint = Vector2.new(0.5, 0.5)
 			g.ZIndex = 8
@@ -339,12 +455,12 @@ local function build(playerGui: Instance)
 			c.ZIndex = 9
 			c.Visible = false
 			-- Round ends, so thick segments join into one smooth bolt instead of a row of bricks.
-			for _, part in { g, c } do
+			for _, part in { h, g, c } do
 				local round = Instance.new("UICorner")
 				round.CornerRadius = UDim.new(0.5, 0)
 				round.Parent = part
 			end
-			boltGlow[b][k], boltCore[b][k] = g, c
+			boltHalo[b][k], boltGlow[b][k], boltCore[b][k] = h, g, c
 		end
 	end
 	-- The RGB split: a cyan and a magenta copy of the word, behind it.
@@ -404,45 +520,172 @@ local function build(playerGui: Instance)
 	flash.Size = UDim2.fromScale(1, 1)
 	flash.BackgroundTransparency = 1
 	flash.ZIndex = 20
+
+
+	-- Build 44: the replay juice pieces (see the juice table).
+	for i, spec in {
+		{ Vector2.new(0, 0), UDim2.fromScale(0, 0), UDim2.fromScale(1, 0.3), 90 },
+		{ Vector2.new(0, 1), UDim2.fromScale(0, 1), UDim2.fromScale(1, 0.3), -90 },
+		{ Vector2.new(0, 0), UDim2.fromScale(0, 0), UDim2.fromScale(0.22, 1), 0 },
+		{ Vector2.new(1, 0), UDim2.fromScale(1, 0), UDim2.fromScale(0.22, 1), 180 },
+	} do
+		local v = frame(gui, "Vignette", Color3.new(0, 0, 0))
+		v.AnchorPoint, v.Position, v.Size = spec[1], spec[2], spec[3]
+		v.BackgroundTransparency = 0.3
+		v.ZIndex = 1
+		v.Visible = false
+		local g = Instance.new("UIGradient")
+		g.Rotation = spec[4]
+		g.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.15), NumberSequenceKeypoint.new(1, 1) })
+		g.Parent = v
+		juice.vignette[i] = v
+	end
+	for i = 1, LINES do
+		local l = frame(gui, "SpeedLine", WHITE)
+		l.AnchorPoint = Vector2.new(0.5, 0.5)
+		l.ZIndex = 2
+		l.Visible = false
+		local g = Instance.new("UIGradient")
+		g.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.5, 0),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		g.Parent = l
+		juice.lines[i] = l
+		juice.lineX[i], juice.lineY[i], juice.lineV[i] = rng:NextNumber(), rng:NextNumber(0.14, 0.86), rng:NextNumber(1.6, 3.2)
+	end
+	for i = 1, RAYS do
+		local r = frame(gui, "Ray", WHITE)
+		r.AnchorPoint = Vector2.new(0.5, 0.5)
+		r.ZIndex = 3
+		r.Visible = false
+		local g = Instance.new("UIGradient")
+		g.Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 1),
+			NumberSequenceKeypoint.new(0.3, 0.05),
+			NumberSequenceKeypoint.new(1, 1),
+		})
+		g.Parent = r
+		juice.rays[i] = r
+	end
+	local stamp = label(gui, "GoalStamp", "GOAL!", Enum.Font.GothamBlack, WHITE)
+	stamp.FontFace = SPORT
+	stamp.AnchorPoint = Vector2.new(0.5, 0.5)
+	stamp.Position = UDim2.fromScale(0.5, 0.33)
+	stamp.Size = UDim2.fromScale(0.44, 0.16)
+	stamp.Rotation = -6
+	stamp.ZIndex = 4 -- Build 45: under the wipe panels (5), so the LIVE wipe covers it
+	stamp.Visible = false
+	local ink = Instance.new("UIStroke")
+	ink.Thickness = 6
+	ink.Color = INK
+	ink.Parent = stamp
+	local stampScale = Instance.new("UIScale")
+	stampScale.Parent = stamp
+	local speed = label(stamp, "Speed", "", Enum.Font.GothamBlack, WHITE)
+	speed.AnchorPoint = Vector2.new(0.5, 0)
+	speed.Position = UDim2.fromScale(0.5, 1.02)
+	speed.Size = UDim2.fromScale(0.8, 0.28)
+	speed.ZIndex = 4
+	local speedInk = Instance.new("UIStroke")
+	speedInk.Thickness = 3
+	speedInk.Color = INK
+	speedInk.Parent = speed
+	juice.stamp, juice.stampInk, juice.stampScale, juice.stampSub = stamp, ink, stampScale, speed
+	local chip = frame(gui, "SlowMo", Color3.fromRGB(235, 48, 56))
+	chip.AnchorPoint = Vector2.new(0, 0.5)
+	chip.Position = UDim2.new(0, 206, 0.045, 0)
+	chip.Size = UDim2.fromOffset(118, 30)
+	chip.Visible = false
+	local chipCorner = Instance.new("UICorner")
+	chipCorner.CornerRadius = UDim.new(0, 6)
+	chipCorner.Parent = chip
+	local chipText = label(chip, "Text", "SLOW-MO", Enum.Font.GothamBlack, WHITE)
+	chipText.Position = UDim2.fromScale(0.08, 0.18)
+	chipText.Size = UDim2.fromScale(0.84, 0.64)
+	juice.slowChip = chip
+	-- The puck streak: an invisible part that follows the replayed puck, with a Trail on it.
+	local tp = Instance.new("Part")
+	tp.Name = "ReplayPuckTrail"
+	tp.Anchored = true
+	tp.CanCollide = false
+	tp.CanQuery = false
+	tp.CanTouch = false
+	tp.CastShadow = false
+	tp.Transparency = 1
+	tp.Size = Vector3.new(0.2, 0.2, 0.2)
+	local a0 = Instance.new("Attachment")
+	a0.Position = Vector3.new(0, 0.32, 0)
+	a0.Parent = tp
+	local a1 = Instance.new("Attachment")
+	a1.Position = Vector3.new(0, -0.32, 0)
+	a1.Parent = tp
+	local tr = Instance.new("Trail")
+	tr.Attachment0, tr.Attachment1 = a0, a1
+	tr.Lifetime = 0.4
+	tr.MinLength = 0.05
+	tr.FaceCamera = true
+	tr.LightEmission = 1
+	tr.LightInfluence = 0
+	tr.WidthScale = NumberSequence.new({ NumberSequenceKeypoint.new(0, 1), NumberSequenceKeypoint.new(1, 0) })
+	tr.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.05), NumberSequenceKeypoint.new(1, 1) })
+	tr.Enabled = false
+	tr.Parent = tp
+	tp.Parent = workspace
+	juice.trail, juice.trailFx = tp, tr
 end
 
 -- Positions the wipe at progress `closeA` / `closeB` (0 = off screen, 1 = closed on the seam).
 -- `fromSides` true slides the panels in along the seam (from the left and the right); false
 -- moves them apart across it (the split).
--- A jagged path between two screen points for bolt b: the middle wanders most, the ends are pinned.
+-- A jagged path between two screen points for bolt b, grown by midpoint displacement (Build 45):
+-- each pass kinks the midpoints of the last pass's pieces, half as far each time, so it has big
+-- natural turns and fine crackle. The ends stay pinned.
 local function rollBolt(b: number, from: Vector2, to: Vector2, jag: number)
 	local pts = boltPoints[b]
-	local d = to - from
-	local n = if d.Magnitude > 1e-3 then Vector2.new(-d.Y, d.X).Unit else Vector2.new(0, 1)
 	pts[1] = from
-	for k = 1, BOLT_SEGS - 1 do
-		local u = k / BOLT_SEGS
-		pts[k + 1] = from + d * u + n * (rng:NextNumber(-1, 1) * jag * math.sin(u * math.pi))
-	end
 	pts[BOLT_SEGS + 1] = to
+	local step, amp = BOLT_SEGS, jag
+	while step > 1 do
+		local half = step // 2
+		for i = 1, BOLT_SEGS - step + 1, step do
+			local p, q = pts[i], pts[i + step]
+			local d = q - p
+			local n = if d.Magnitude > 1e-3 then Vector2.new(-d.Y, d.X).Unit else Vector2.new(0, 1)
+			pts[i + half] = (p + q) / 2 + n * (rng:NextNumber(-1, 1) * amp)
+		end
+		step, amp = half, amp * 0.55
+	end
 end
 
--- Draws bolt b (fade 0 = solid, 1 = gone) with a core this many pixels wide.
-local function showBolt(b: number, fade: number, width: number)
+-- Draws bolt b (fade 0 = solid, 1 = gone) with a core this many pixels wide: a white core, an
+-- electric glow and a wide faint halo. A branch (taper) thins out toward its tip.
+local function showBolt(b: number, fade: number, width: number, taper: boolean?)
 	local pts = boltPoints[b]
 	local on = fade < 1 and pts[BOLT_SEGS + 1] ~= nil
+	local tint = boltTint[b] or VOLT
 	for k = 1, BOLT_SEGS do
-		local c, g = boltCore[b][k], boltGlow[b][k]
-		c.Visible, g.Visible = on, on
+		local c, g, h = boltCore[b][k], boltGlow[b][k], boltHalo[b][k]
+		c.Visible, g.Visible, h.Visible = on, on, on
 		if on then
 			local p, q = pts[k], pts[k + 1]
 			local mid, seg = (p + q) / 2, q - p
-			-- Thicker toward the middle of the bolt, tapering at the tip.
-			local w = width * (0.6 + 0.4 * math.sin((k - 0.5) / BOLT_SEGS * math.pi))
+			local env = if taper then 1 - 0.75 * (k - 1) / BOLT_SEGS else 0.6 + 0.4 * math.sin((k - 0.5) / BOLT_SEGS * math.pi)
+			local w = width * env
 			local len = seg.Magnitude + w
 			local rot = math.deg(math.atan2(seg.Y, seg.X))
-			c.Position, g.Position = UDim2.fromOffset(mid.X, mid.Y), UDim2.fromOffset(mid.X, mid.Y)
-			c.Rotation, g.Rotation = rot, rot
+			local at = UDim2.fromOffset(mid.X, mid.Y)
+			c.Position, g.Position, h.Position = at, at, at
+			c.Rotation, g.Rotation, h.Rotation = rot, rot, rot
 			c.Size = UDim2.fromOffset(len, w)
-			g.Size = UDim2.fromOffset(len + w * 1.6, w * 2.8)
+			g.Size = UDim2.fromOffset(len + w * 1.4, w * 2.6)
+			h.Size = UDim2.fromOffset(len + w * 3, w * 7)
 			c.BackgroundTransparency = fade
-			g.BackgroundColor3 = boltTint[b] or VOLT
-			g.BackgroundTransparency = 0.3 + fade * 0.7
+			g.BackgroundColor3 = tint
+			g.BackgroundTransparency = 0.25 + fade * 0.75
+			h.BackgroundColor3 = tint
+			h.BackgroundTransparency = 0.86 + fade * 0.14
 		end
 	end
 end
@@ -534,13 +777,40 @@ end
 -- caller swaps what is underneath once it is covered (at WIPE_COVER).
 local WIPE_COVER = 0.36
 local WIPE_TOTAL = 0.74
-local STROBES = { 0.12, 0.2, 0.28, 0.46, 0.54 }
+local STROBES = { 0.2, 0.46 }
+
+-- Build 45: panel detail. Each panel carries motion streaks that run along the seam (sliding the
+-- way the panel travels), a glow that blooms along its seam edge as the two meet and flickers
+-- with the lightning, and a sheen that sweeps across it while it is shut.
+local function drawDetail(t: number, shut: number, flick: number)
+	local size = gui.AbsoluteSize
+	local diag = math.sqrt(size.X * size.X + size.Y * size.Y)
+	local L = diag * 2.2
+	for side = 1, 2 do
+		local dir = if side == 1 then 1 else -1
+		for i, s in detail.streaks[side] do
+			local u = (detail.streakX[i] + t * detail.streakV[i] * dir) % 1
+			local len = detail.streakL[i] * size.X
+			local d = detail.streakD[i] * size.Y
+			local x = L / 2 + (u - 0.5) * diag * 1.3
+			s.Size = UDim2.fromOffset(len, detail.streakW[i])
+			s.Position = if side == 1 then UDim2.new(0, x, 1, -d) else UDim2.new(0, x, 0, d)
+			-- Brighter close to the seam, and brightest while the panels are moving.
+			s.BackgroundTransparency = 1 - (0.12 + 0.5 * (1 - detail.streakD[i] / 0.3)) * (0.45 + 0.55 * (1 - shut))
+		end
+		local glow = detail.glow[side]
+		glow.Size = UDim2.new(1, 0, 0, size.Y * 0.16)
+		glow.BackgroundTransparency = 1 - math.clamp(shut * (0.55 + 0.35 * flick), 0, 0.92)
+		detail.sheen[side].Offset = Vector2.new(-0.45 + 0.9 * math.clamp((t - 0.2) / 0.38, 0, 1), 0)
+	end
+end
+
 local function drawWipe(t: number)
 	local size = gui.AbsoluteSize
 	local diag = math.sqrt(size.X * size.X + size.Y * size.Y)
 	-- The panels slam shut with a jolt: the screen shakes hardest as they meet.
 	local quake = math.max(0, 1 - math.abs(t - 0.3) / 0.26)
-	jolt = Vector2.new(rng:NextNumber(-1, 1), rng:NextNumber(-1, 1)) * 18 * quake
+	jolt = Vector2.new(rng:NextNumber(-1, 1), rng:NextNumber(-1, 1)) * 16 * quake
 	-- 0.00 - 0.12: the slash streaks across the screen along the seam.
 	local s = ease(t / 0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
 	slash.Visible = t < 0.5
@@ -553,57 +823,64 @@ local function drawWipe(t: number)
 	slash.Position = UDim2.fromOffset(size.X / 2 + math.cos(a) * along, size.Y / 2 + math.sin(a) * along)
 	slash.BackgroundTransparency = if t < 0.3 then 0 else math.clamp((t - 0.3) / 0.2, 0, 1)
 	-- 0.06 - 0.30: the panels slam in from either side, A a beat ahead of B.
+	local shut
 	if t < WIPE_COVER + 0.08 then
 		local ca = ease((t - 0.06) / 0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 		local cb = ease((t - 0.1) / 0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
 		placePanels(ca, cb, true)
+		shut = math.min(ca, cb)
 	else
 		-- 0.44 - 0.74: they split apart across the seam onto what is now underneath.
 		local u = ease((t - (WIPE_COVER + 0.08)) / 0.3, Enum.EasingStyle.Quint, Enum.EasingDirection.In)
 		placePanels(1 - u, 1 - u, false)
+		shut = 1 - u
 	end
-	-- Lightning crackles along the seam while it is shut: two bolts run out from the middle along
-	-- it and the rest fork off it, all re-struck every 0.045 s, flickering, then fading out.
 	local centre = size / 2
 	local alongV = Vector2.new(math.cos(a), math.sin(a))
 	local acrossV = Vector2.new(-alongV.Y, alongV.X)
-	-- Lightning storm: two bolts run out along the seam from the middle, six strike down onto it
-	-- from the top and bottom of the screen, and the rest fork off them. All are re-struck every
-	-- 0.04 s in shifting electric colours, flickering, then fading out after the cover.
+	-- Lightning (Build 45: reworked). Two main bolts run out along the seam from the middle and
+	-- four strike down onto it from above and below; the rest fork off them and taper. Bolts are
+	-- grown by midpoint displacement (big kinks, then finer ones), drawn in three layers (a white
+	-- core, an electric glow and a wide soft halo) in one cold blue-white palette, and re-struck
+	-- every 0.05 s with an afterglow: each strike starts bright and dims until the next.
+	local flick = 0
 	if t > 0.05 and t < WIPE_COVER + 0.3 then
-		local roll = math.floor(t / 0.06)
+		local roll = math.floor(t / 0.05)
 		if roll ~= boltRoll then
 			boltRoll = roll
 			retint()
 			local reach = diag * 0.6
-			rollBolt(1, centre, centre + alongV * reach + acrossV * rng:NextNumber(-40, 40), 70)
-			rollBolt(2, centre, centre - alongV * reach + acrossV * rng:NextNumber(-40, 40), 70)
-			for b = 3, 8 do
-				local hit = centre + alongV * (rng:NextNumber(-1, 1) * reach * 0.75)
+			rollBolt(1, centre, centre + alongV * reach + acrossV * rng:NextNumber(-30, 30), 60)
+			rollBolt(2, centre, centre - alongV * reach + acrossV * rng:NextNumber(-30, 30), 60)
+			for b = 3, 6 do
+				local hit = centre + alongV * (rng:NextNumber(-1, 1) * reach * 0.7)
 				local fromY = if b % 2 == 0 then -20 else size.Y + 20
-				local from = Vector2.new(hit.X + rng:NextNumber(-size.X * 0.25, size.X * 0.25), fromY)
-				rollBolt(b, from, hit, 90)
+				local from = Vector2.new(hit.X + rng:NextNumber(-size.X * 0.2, size.X * 0.2), fromY)
+				rollBolt(b, from, hit, 80)
 			end
-			for b = 9, BOLTS do
-				rollBranch(b, rng:NextInteger(1, 8), rng:NextNumber(60, size.Y * 0.22), 22)
+			for b = 7, BOLTS do
+				rollBranch(b, rng:NextInteger(1, 6), rng:NextNumber(50, size.Y * 0.2), 26)
 			end
-			for _, s in { stripeA, stripeB } do
-				s.BackgroundColor3 = if rng:NextNumber() < 0.5 then WHITE else boltTint[1]
+			for _, st in { stripeA, stripeB } do
+				st.BackgroundColor3 = if rng:NextNumber() < 0.6 then WHITE else boltTint[1]
 			end
 		end
+		local after = (t % 0.05) / 0.05 -- 0 at the strike, 1 just before the next
 		local fade = math.clamp((t - (WIPE_COVER + 0.14)) / 0.16, 0, 1)
+		local px = math.max(0.6, size.Y / 1080)
 		for b = 1, BOLTS do
-			-- Thick, heavy bolts sized to the screen (about 18 / 12 / 6 px at 1080p), flickering less.
-			local flicker = if b > 2 and rng:NextNumber() < 0.12 then 1 else 0
-			local px = math.max(0.6, size.Y / 1080)
-			showBolt(b, math.min(1, fade + flicker), px * (if b <= 2 then 18 elseif b <= 8 then 12 else 6))
+			local main = b <= 2
+			local width = px * (if main then 14 elseif b <= 6 then 10 else 5)
+			showBolt(b, math.min(1, fade + after * (if main then 0.25 else 0.45)), width, b > 6)
 		end
-		setEdges((1 - fade) * (0.75 + 0.25 * rng:NextNumber()), boltTint[1] or VOLT)
+		flick = (1 - after) * (1 - fade)
+		setEdges((1 - fade) * (0.55 + 0.35 * (1 - after)), boltTint[1] or VOLT)
 	else
 		hideBolts()
 		setEdges(0, VOLT)
 		stripeA.BackgroundColor3, stripeB.BackgroundColor3 = WHITE, WHITE
 	end
+	drawDetail(t, shut, flick)
 	-- Sparks burst off the seam as the word lands.
 	if t < 0.16 then
 		for i = 1, SPARKS do
@@ -618,16 +895,17 @@ local function drawWipe(t: number)
 		p.Visible = on
 		if on then
 			local dir = sparkDir[i]
-			local pos = centre + alongV * ((i - SPARKS / 2) * size.X * 0.018) + dir * (size.Y * 1.1 * sparkAge)
+			-- Sparks fall a little as they fly (gravity), so they arc instead of moving in lines.
+			local pos = centre + alongV * ((i - SPARKS / 2) * size.X * 0.018) + dir * (size.Y * 1.1 * sparkAge) + Vector2.new(0, size.Y * 0.9 * sparkAge * sparkAge)
 			p.Position = UDim2.fromOffset(pos.X, pos.Y)
-			p.Rotation = math.deg(math.atan2(dir.Y, dir.X))
+			p.Rotation = math.deg(math.atan2(dir.Y + 1.8 * sparkAge, dir.X))
 			p.Size = UDim2.fromOffset(26 * (1 - sparkAge / life) + 4, 3)
-			p.BackgroundColor3 = TINTS[i % #TINTS + 1]:Lerp(WHITE, if i % 2 == 0 then 0.6 else 0)
+			p.BackgroundColor3 = if i % 3 == 0 then WHITE else VOLT:Lerp(WHITE, 0.5)
 			p.BackgroundTransparency = sparkAge / life
 		end
 	end
-	-- The word on the seam punches in while the panels are shut, shaking with an RGB split and a
-	-- bright band sweeping across it.
+	-- The word on the seam punches in while the panels are shut, shaking with a slight colour
+	-- split and a bright band sweeping across it.
 	local shown = t > 0.16 and t < WIPE_COVER + 0.2
 	seamText.Visible = shown
 	splitA.Visible = shown
@@ -638,33 +916,31 @@ local function drawWipe(t: number)
 		seamText.TextTransparency = 1 - math.clamp((t - 0.16) / 0.06, 0, 1)
 		local shake = math.max(0, 1 - (t - 0.16) / 0.3)
 		local jx, jy = rng:NextNumber(-1, 1) * 6 * shake, rng:NextNumber(-1, 1) * 4 * shake
-		local spread = 4 + 6 * shake
+		local spread = 2 + 5 * shake
 		seamText.Position = UDim2.new(0.5, jx * 0.4, 0.5, jy * 0.4)
 		splitA.Position = UDim2.new(0.5, -spread + jx, 0.5, jy)
 		splitB.Position = UDim2.new(0.5, spread - jx, 0.5, -jy)
 		for _, l in { splitA, splitB } do
 			l.Text = seamText.Text
-			l.TextTransparency = 0.35 + 0.65 * seamText.TextTransparency
+			l.TextTransparency = 0.45 + 0.55 * seamText.TextTransparency + 0.4 * (1 - shake)
 		end
 		for _, sc in splitScales do
 			sc.Scale = seamScale.Scale
 		end
 		textShine.Offset = Vector2.new(-1 + 2 * math.clamp((t - 0.2) / 0.3, 0, 1), 0)
 	end
-	-- A lightning strobe: coloured strikes in a stutter round the white pop at the cover.
+	-- One white pop at the cover, and two soft electric flickers round it (not a disco strobe).
 	local f = math.abs(t - WIPE_COVER)
-	local beat, gap = 0, 1
-	for i, at in STROBES do
-		if math.abs(t - at) < gap then
-			beat, gap = i, math.abs(t - at)
-		end
+	local gap = 1
+	for _, at in STROBES do
+		gap = math.min(gap, math.abs(t - at))
 	end
 	if f < 0.05 then
 		flash.BackgroundColor3 = WHITE
-		flash.BackgroundTransparency = 0.3 + f * 10
-	elseif gap < 0.025 then
-		flash.BackgroundColor3 = TINTS[(beat - 1) % #TINTS + 1]
-		flash.BackgroundTransparency = 0.5 + gap * 14
+		flash.BackgroundTransparency = 0.5 + f * 10
+	elseif gap < 0.02 then
+		flash.BackgroundColor3 = VOLT
+		flash.BackgroundTransparency = 0.75 + gap * 10
 	else
 		flash.BackgroundTransparency = 1
 	end
@@ -674,6 +950,173 @@ end
 -- border of the REPLAY bug just hums between white and electric blue.
 local function drawPlayingFx(now: number)
 	bugStroke.Color = WHITE:Lerp(VOLT, 0.5 + 0.5 * math.sin(now * 14))
+end
+
+-- Build 44: the replay's own grade and blur, made again if anything removed them.
+local function post(): (ColorCorrectionEffect, BlurEffect)
+	local Lighting = game:GetService("Lighting")
+	local grade = juice.grade
+	if not grade or not grade.Parent then
+		local g = Instance.new("ColorCorrectionEffect")
+		g.Name = "ReplayGrade"
+		g.Enabled = false
+		g.Parent = Lighting
+		grade = g
+		juice.grade = g
+	end
+	local blur = juice.blur
+	if not blur or not blur.Parent then
+		local b = Instance.new("BlurEffect")
+		b.Name = "ReplayBlur"
+		b.Size = 0
+		b.Enabled = false
+		b.Parent = Lighting
+		blur = b
+		juice.blur = b
+	end
+	return grade :: ColorCorrectionEffect, blur :: BlurEffect
+end
+
+-- The replay picture comes up: grade, vignette, a fresh trail in the scoring team's colour.
+local function juiceStart()
+	juice.hitAt = 0
+	juice.shake = Prefs.get("shake") ~= false
+	juice.calm = Prefs.get("reduceParticles") == true or Prefs.get("lowGraphics") == true
+	juice.color = if info and typeof(info.color) == "Color3" then info.color else WHITE
+	juice.trailArmed = 0
+	for _, v in juice.vignette do
+		v.Visible = true
+	end
+	local grade = post()
+	grade.Saturation = 0.22
+	grade.Contrast = 0.12
+	grade.Brightness = 0
+	grade.TintColor = WHITE:Lerp(juice.color, 0.07)
+	grade.Enabled = true
+	local tr = juice.trailFx :: Trail
+	tr.Enabled = false
+	tr.Color = ColorSequence.new(WHITE, juice.color)
+end
+
+-- The goal moment: the replay's cursor reaches the goal line.
+local function juiceGoal(now: number)
+	juice.hitAt = now
+	juice.raySeed = rng:NextNumber(0, math.pi)
+	flash.BackgroundTransparency = 0.15
+	TweenService:Create(flash, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 1 }):Play()
+	local stamp = juice.stamp :: TextLabel
+	local ink = juice.stampInk :: UIStroke
+	local sub = juice.stampSub :: TextLabel
+	stamp.Visible = true
+	ink.Color = juice.color:Lerp(INK, 0.35)
+	sub.Text = if info and info.speedText then string.upper(tostring(info.speedText)) else ""
+	if not juice.calm then
+		local _, blur = post()
+		blur.Size = 12
+		blur.Enabled = true
+	end
+end
+
+local function juiceOff()
+	juice.hitAt = 0
+	for _, v in juice.vignette do
+		v.Visible = false
+	end
+	for _, l in juice.lines do
+		l.Visible = false
+	end
+	for _, r in juice.rays do
+		r.Visible = false
+	end
+	local stamp = juice.stamp :: TextLabel
+	local chip = juice.slowChip :: Frame
+	local tr = juice.trailFx :: Trail
+	stamp.Visible = false
+	chip.Visible = false
+	tr.Enabled = false
+	tr:Clear()
+	local grade, blur = post()
+	grade.Enabled = false
+	blur.Enabled = false
+	blur.Size = 0
+end
+
+-- Every playing frame: chip, speed lines, the stamp, the rays and the post effects.
+local function drawJuice(now: number, dt: number, slow: boolean)
+	local camera = workspace.CurrentCamera
+	local view = camera.ViewportSize
+	local chip = juice.slowChip :: Frame
+	chip.Visible = slow
+	chip.BackgroundTransparency = if (now * 3) % 1 < 0.6 then 0 else 0.4
+	-- Speed lines: the broadcast shot while the puck flies; they stream the other way.
+	local strength = if lastShot == 1 and not juice.calm then math.clamp((juice.speed - 25) / 45, 0, 1) else 0
+	for i, l in juice.lines do
+		if strength < 0.03 then
+			l.Visible = false
+			continue
+		end
+		local x = juice.lineX[i] - juice.lineDir * juice.lineV[i] * dt
+		if x < -0.25 then
+			x += 1.5
+			juice.lineY[i] = rng:NextNumber(0.14, 0.86)
+		elseif x > 1.25 then
+			x -= 1.5
+			juice.lineY[i] = rng:NextNumber(0.14, 0.86)
+		end
+		juice.lineX[i] = x
+		l.Visible = true
+		l.Position = UDim2.fromScale(x, juice.lineY[i])
+		l.Size = UDim2.new(0.1 + 0.18 * strength * (juice.lineV[i] / 3.2), 0, 0, 2)
+		l.BackgroundTransparency = 1 - 0.6 * strength
+	end
+	local grade, blur = post()
+	if juice.hitAt <= 0 then
+		return
+	end
+	local age = now - juice.hitAt
+	-- GOAL! slams down (2.6x to 1x in 0.16 s, a little overshoot), then breathes.
+	local stampScale = juice.stampScale :: UIScale
+	local stamp = juice.stamp :: TextLabel
+	if age < 0.16 then
+		stampScale.Scale = 2.6 - 1.7 * ease(age / 0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+	elseif age < 0.3 then
+		stampScale.Scale = 0.9 + 0.1 * ease((age - 0.16) / 0.14, Enum.EasingStyle.Back, Enum.EasingDirection.Out)
+	else
+		stampScale.Scale = 1 + 0.03 * math.sin((age - 0.3) * 6)
+	end
+	stamp.Rotation = -6 + (if age < 0.35 and juice.shake then math.noise(age * 40, 2.5) * 6 * (1 - age / 0.35) else 0)
+	-- Rays burst out from the puck on the screen.
+	local u = math.clamp(age / 0.55, 0, 1)
+	local p, onScreen = camera:WorldToViewportPoint(juice.puck)
+	local centre = if onScreen then Vector2.new(p.X, p.Y) else view / 2
+	for i, r in juice.rays do
+		if juice.calm or u >= 1 then
+			r.Visible = false
+			continue
+		end
+		local angle = juice.raySeed + (i / RAYS) * math.pi * 2 + (if i % 2 == 0 then 0.09 else 0)
+		local dir = Vector2.new(math.cos(angle), math.sin(angle))
+		local len = (60 + 260 * u) * (1 - u * 0.6)
+		local dist = 30 + u * view.Y * 0.45
+		local mid = centre + dir * (dist + len / 2)
+		r.Visible = true
+		r.Position = UDim2.fromOffset(mid.X, mid.Y)
+		r.Size = UDim2.fromOffset(len, (if i % 3 == 0 then 6 else 3) * (1 - u * 0.5))
+		r.Rotation = math.deg(angle)
+		r.BackgroundColor3 = if i % 2 == 0 then WHITE else juice.color
+		r.BackgroundTransparency = u
+	end
+	-- Post: a bright pop that settles, and a blur pulse that clears in 0.25 s.
+	local pop = math.clamp(1 - age / 0.4, 0, 1)
+	grade.Brightness = 0.3 * pop * pop
+	grade.Contrast = 0.12 + 0.12 * pop
+	if blur.Enabled then
+		local b = math.clamp(1 - age / 0.25, 0, 1)
+		blur.Size = 12 * b
+		if b <= 0 then
+			blur.Enabled = false
+		end
+	end
 end
 
 local voted = false
@@ -869,6 +1312,7 @@ local function finish()
 	slash.Visible = false
 	seamText.Visible = false
 	hideEffects()
+	juiceOff()
 	flash.BackgroundTransparency = 1
 	gui.Enabled = false
 	frozen = false
@@ -950,9 +1394,15 @@ end
 -- How long the replay runs in real time (for the progress line).
 local function realLength(): number
 	local total, t, step = 0, replayStart, 1 / 120
-	while t < replayEnd do
+	while t < replayEnd and t < replayGoal do
 		t += rateAt(t) * step
 		total += step
+	end
+	if t < replayEnd then
+		-- Build 44: the hit-stop, then the quicker finish.
+		total += HIT_STOP
+		t += HIT_STOP * HIT_RATE
+		total += math.max(0, replayEnd - t) / AFTER_RATE
 	end
 	return total
 end
@@ -1000,6 +1450,7 @@ local function update(dt: number)
 			cursor = replayStart
 			camX = 0
 			lastShot = 0
+			juiceStart()
 		end
 		if age >= WIPE_TOTAL then
 			placePanels(0, 0, true)
@@ -1010,10 +1461,18 @@ local function update(dt: number)
 			end
 		end
 	elseif phase == "playing" then
-		cursor += rateAt(cursor) * dt
+		local rate = rateAt(cursor)
+		if cursor >= replayGoal then
+			if juice.hitAt <= 0 then
+				juiceGoal(now)
+			end
+			rate = if now - juice.hitAt < HIT_STOP then HIT_RATE else AFTER_RATE
+		end
+		cursor += rate * dt
 		progress.Size = UDim2.new(math.clamp((cursor - replayStart) / math.max(0.01, replayEnd - replayStart), 0, 1), 0, 0, 4)
 		bugDot.BackgroundTransparency = if (now * 2) % 1 < 0.5 then 0 else 0.7
 		drawPlayingFx(now)
+		drawJuice(now, dt, rate < 0.7)
 		if cursor >= replayEnd then
 			cursor = replayEnd
 			enter("wipeOut", now)
@@ -1021,10 +1480,14 @@ local function update(dt: number)
 	elseif phase == "wipeOut" then
 		seamText.Text = info and info.outText or "LIVE"
 		drawWipe(age)
+		if drawing then
+			drawJuice(now, dt, false) -- the rays finish fading under the wipe
+		end
 		if drawing and age >= WIPE_COVER then
 			drawing = false
 			restoreOthers()
 			setDressing(false)
+			juiceOff()
 		end
 		if age >= WIPE_TOTAL then
 			finish()
@@ -1060,8 +1523,40 @@ function Replay.frame(): ({ SkaterFrame }, number, number, number, number, numbe
 			TweenService:Create(flash, TweenInfo.new(0.18), { BackgroundTransparency = 1 }):Play()
 		end
 		local eye = Vector3.new(netSide * (GOAL_X + 7), 9, netZ * 16)
+		local look = puck:Lerp(Vector3.new(netSide * (GOAL_X - 6), 1, 0), 0.5)
+		-- Build 44: a slow push in on a slight Dutch tilt for the finish.
+		local push = math.clamp((cursor - (replayGoal - NET_CAM_LEAD)) / (NET_CAM_LEAD + AFTER_GOAL), 0, 1)
+		eye = eye:Lerp(look, 0.2 * push)
 		fov = 52
-		cf = CFrame.lookAt(eye, puck:Lerp(Vector3.new(netSide * (GOAL_X - 6), 1, 0), 0.5))
+		cf = CFrame.lookAt(eye, look) * CFrame.Angles(0, 0, math.rad(4 * netSide * netZ))
+	end
+	-- Build 44: handheld drift on the broadcast shot, the goal shake and FOV punch, the puck
+	-- streak and what the speed lines and rays need.
+	local clock = os.clock()
+	if juice.shake and lastShot == 1 then
+		cf = cf * CFrame.new(math.noise(clock * 0.7, 2.1) * 0.5, math.noise(clock * 0.7, 5.3) * 0.35, 0)
+	end
+	if juice.hitAt > 0 then
+		local a = clock - juice.hitAt
+		local env = if a < 0.6 then (1 - a / 0.6) ^ 2 else 0
+		if juice.shake and env > 0 then
+			local t = clock * 38
+			cf = cf * CFrame.new(math.noise(t, 1.3) * 1.1 * env, math.noise(t, 7.1) * 0.7 * env, 0)
+				* CFrame.Angles(0, 0, math.noise(t, 3.7) * 0.06 * env)
+		end
+		fov -= 9 * env
+	end
+	juice.puck = puck
+	juice.speed = math.sqrt(pvx * pvx + pvz * pvz)
+	juice.lineDir = if cf.RightVector:Dot(Vector3.new(pvx, 0, pvz)) >= 0 then 1 else -1
+	local tp, tr = juice.trail :: Part, juice.trailFx :: Trail
+	tp.CFrame = CFrame.new(puck)
+	if juice.trailArmed == 0 then
+		juice.trailArmed = 1
+		tr:Clear()
+	elseif juice.trailArmed == 1 then
+		-- Build 46: the replayed puck has no streak either (no trail behind any puck).
+		juice.trailArmed = 2
 	end
 	return out, px, py, pz, pvx, pvz, cf, fov
 end

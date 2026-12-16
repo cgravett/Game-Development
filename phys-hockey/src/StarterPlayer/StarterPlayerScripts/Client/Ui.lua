@@ -132,7 +132,9 @@ function Ui.button(text: string, props: { [string]: any }, onClick: () -> ()): T
 	}
 	-- Build 36: NoGrow = true keeps the button its size on hover (cards in a clipped row, and
 	-- buttons sat close to text, where growing looked like a glitch).
-	local grow = if props.NoGrow then 1 else 1.025
+	-- Build 42: no button grows on hover any more (the user dislikes it); a press still shrinks
+	-- it a touch. NoGrow is still accepted and does nothing.
+	local grow = 1
 	for key, value in props do
 		if key ~= "NoGrow" then
 			base[key] = value
@@ -192,8 +194,11 @@ function Ui.fadeIn(frame: GuiObject)
 	frame.Visible = true
 	local scale = frame:FindFirstChildOfClass("UIScale")
 	if scale then
-		scale.Scale = 0.96
-		TweenService:Create(scale, TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+		-- Build 48: pop to the panel's fitted size (Menu fit() stores it as the "Fit" attribute), not
+		-- to 1, which undid the fit and let tall panels run off small screens.
+		local target = scale:GetAttribute("Fit") or 1
+		scale.Scale = target * 0.96
+		TweenService:Create(scale, TweenInfo.new(0.2, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = target }):Play()
 	end
 end
 

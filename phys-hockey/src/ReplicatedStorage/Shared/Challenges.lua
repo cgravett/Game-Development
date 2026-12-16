@@ -6,8 +6,10 @@
 
 local Challenges = {}
 
--- Paid for each one done: pass XP while a season runs, else the same number of coins.
-Challenges.Reward = 200
+-- Paid for each one done. Build 45: always Reward coins (the user's 250); while a season runs
+-- the challenge also gives PassXP season pass XP, as it did before.
+Challenges.Reward = 250
+Challenges.PassXP = 200
 Challenges.Count = 4
 -- 1 January 2024, 00:00 UTC: days count from here.
 local EPOCH = 1704067200

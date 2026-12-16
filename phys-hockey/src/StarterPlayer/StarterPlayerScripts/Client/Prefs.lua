@@ -84,10 +84,23 @@ function Prefs.setBind(action: string, bind: string)
 	scheduleSave()
 end
 
+-- Build 44: the phone controls' layout ({ [item]: { x, y, s } }; a missing item uses its default).
+function Prefs.touchItem(id: string): { x: number, y: number, s: number }
+	local saved = current.touch and current.touch[id]
+	return saved or Settings.TouchDefaults[id]
+end
+
+function Prefs.setTouch(layout: any)
+	current.touch = Settings.sanitizeTouch(layout)
+	fire("touch", current.touch)
+	scheduleSave()
+end
+
 -- A copy of every setting, for the Settings panel's CANCEL.
 function Prefs.snapshot(): Settings.Values
 	local copy = table.clone(current)
 	copy.binds = table.clone(current.binds)
+	copy.touch = table.clone(current.touch or {})
 	return copy
 end
 
@@ -98,7 +111,9 @@ function Prefs.restore(snap: Settings.Values)
 end
 
 function Prefs.resetAll()
+	local tipSeen = current.controlsTipSeen
 	current = Settings.defaults()
+	current.controlsTipSeen = tipSeen -- Build 49: a reset never brings the one-time card back
 	fire("*", current)
 	scheduleSave()
 end
